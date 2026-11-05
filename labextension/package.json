@@ -7,7 +7,7 @@
   "types": "lib/index.d.ts",
   "style": "style/index.css",
   "scripts": {
-    "build": "jlpm build:lib && jlpm build:labextension",
+    "build": "npm run build:lib && npm run build:labextension",
     "build:lib": "tsc --sourceMap",
     "build:labextension": "jupyter labextension build ."
   },

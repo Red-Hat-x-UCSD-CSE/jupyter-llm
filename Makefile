@@ -11,15 +11,17 @@ local-setup:
 	$(VENV_BIN)/python -m pip install --upgrade pip
 	$(VENV_BIN)/python -m pip install -e ".[notebook,local]"
 	$(NPM) --prefix labextension ci
-	$(NPM) --prefix labextension run build
-	$(VENV_BIN)/$(JUPYTER) labextension develop ./labextension --overwrite
+	PATH="$(CURDIR)/$(VENV_BIN):$$PATH" SSL_CERT_FILE="$$($(VENV_BIN)/python -m certifi)" $(NPM) --prefix labextension run build
+	mkdir -p $(VENV)/share/jupyter/labextensions
+	ln -sfn "$(CURDIR)/labextension/jupyter_ai_first_labextension/labextension" $(VENV)/share/jupyter/labextensions/jupyter-ai-first-labextension
 
 local-build:
-	$(NPM) --prefix labextension run build
-	$(VENV_BIN)/$(JUPYTER) labextension develop ./labextension --overwrite
+	PATH="$(CURDIR)/$(VENV_BIN):$$PATH" SSL_CERT_FILE="$$($(VENV_BIN)/python -m certifi)" $(NPM) --prefix labextension run build
+	mkdir -p $(VENV)/share/jupyter/labextensions
+	ln -sfn "$(CURDIR)/labextension/jupyter_ai_first_labextension/labextension" $(VENV)/share/jupyter/labextensions/jupyter-ai-first-labextension
 
 test:
-	$(PYTHON) -m pytest -q
+	$(VENV_BIN)/python -m pytest -q
 
 local:
 	$(VENV_BIN)/$(JUPYTER) lab notebooks/ai_first_blank.ipynb
