@@ -8,26 +8,26 @@ VENV_BIN := $(VENV)/bin
 
 local-setup:
 	$(PYTHON) -m venv $(VENV)
-	$(VENV_BIN)/python -m pip install --upgrade pip
-	$(VENV_BIN)/python -m pip install -e ".[notebook,local]"
+	"$(VENV_BIN)/python" -m pip install --upgrade pip
+	"$(VENV_BIN)/python" -m pip install -e ".[notebook,local]"
 	$(NPM) --prefix labextension ci
-	PATH="$(CURDIR)/$(VENV_BIN):$$PATH" SSL_CERT_FILE="$$($(VENV_BIN)/python -m certifi)" $(NPM) --prefix labextension run build
-	mkdir -p $(VENV)/share/jupyter/labextensions
-	ln -sfn "$(CURDIR)/labextension/jupyter_ai_first_labextension/labextension" $(VENV)/share/jupyter/labextensions/jupyter-ai-first-labextension
+	PATH="$(CURDIR)/$(VENV_BIN):$$PATH" SSL_CERT_FILE="$${SSL_CERT_FILE:-$$($(VENV_BIN)/python -m certifi)}" $(NPM) --prefix labextension run build
+	mkdir -p "$(VENV)/share/jupyter/labextensions"
+	ln -sfn "$(CURDIR)/labextension/jupyter_ai_first_labextension/labextension" "$(VENV)/share/jupyter/labextensions/jupyter-ai-first-labextension"
 
 local-build:
-	PATH="$(CURDIR)/$(VENV_BIN):$$PATH" SSL_CERT_FILE="$$($(VENV_BIN)/python -m certifi)" $(NPM) --prefix labextension run build
-	mkdir -p $(VENV)/share/jupyter/labextensions
-	ln -sfn "$(CURDIR)/labextension/jupyter_ai_first_labextension/labextension" $(VENV)/share/jupyter/labextensions/jupyter-ai-first-labextension
+	PATH="$(CURDIR)/$(VENV_BIN):$$PATH" SSL_CERT_FILE="$${SSL_CERT_FILE:-$$($(VENV_BIN)/python -m certifi)}" $(NPM) --prefix labextension run build
+	mkdir -p "$(VENV)/share/jupyter/labextensions"
+	ln -sfn "$(CURDIR)/labextension/jupyter_ai_first_labextension/labextension" "$(VENV)/share/jupyter/labextensions/jupyter-ai-first-labextension"
 
 test:
-	$(VENV_BIN)/python -m pytest -q
+	"$(VENV_BIN)/python" -m pytest -q
 
 local:
-	$(VENV_BIN)/$(JUPYTER) lab notebooks/ai_first_blank.ipynb
+	"$(VENV_BIN)/$(JUPYTER)" lab notebooks/ai_first_blank.ipynb
 
 local-live:
 	if test -f .env; then set -a; . ./.env; set +a; fi; AI_FIRST_DISABLE_DETERMINISTIC=true $(VENV_BIN)/$(JUPYTER) lab notebooks/ai_first_blank.ipynb
 
 clean-local:
-	rm -rf $(VENV)
+	rm -rf "$(VENV)"
