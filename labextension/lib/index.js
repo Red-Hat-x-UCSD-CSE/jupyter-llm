@@ -68,59 +68,73 @@ async function proposeWithNotebookKernel(panel, request) {
         'print(json.dumps({"workflow": [asdict(cell) for cell in proposal.workflow], "decision_point": proposal.decision_point, "branches": [asdict(branch) for branch in proposal.experiment.branches]}))',
     ].join('\n');
     let output = '';
+    let kernelError = '';
     const future = kernel.requestExecute({ code });
     future.onIOPub = (message) => {
-        var _a, _b, _c, _d, _e;
+        var _a, _b, _c, _d, _e, _f, _g, _h;
         if (((_a = message.header) === null || _a === void 0 ? void 0 : _a.msg_type) === 'stream')
             output += ((_b = message.content) === null || _b === void 0 ? void 0 : _b.text) || '';
         if (((_c = message.header) === null || _c === void 0 ? void 0 : _c.msg_type) === 'execute_result') {
             output += ((_e = (_d = message.content) === null || _d === void 0 ? void 0 : _d.data) === null || _e === void 0 ? void 0 : _e['text/plain']) || '';
         }
-    };
-    await future.done;
-    const payload = parseKernelJson(output, 'The live planner');
-    if (!Array.isArray(payload.workflow) || !payload.workflow.length)
-        throw new Error('The live model returned no notebook cells');
-    const workflow = payload.workflow.map((cell, index) => {
-        if (!cell || typeof cell !== 'object' || !cell.id || !cell.title || !cell.purpose || !cell.code) {
-            throw new Error(`The live model returned an incomplete notebook cell at position ${index + 1}`);
+        if (((_f = message.header) === null || _f === void 0 ? void 0 : _f.msg_type) === 'error') {
+            kernelError = `${((_g = message.content) === null || _g === void 0 ? void 0 : _g.ename) || 'Kernel error'}: ${((_h = message.content) === null || _h === void 0 ? void 0 : _h.evalue) || ''}`;
         }
-        return {
-            id: String(cell.id), title: String(cell.title), purpose: String(cell.purpose), code: String(cell.code),
-            depends_on: Array.isArray(cell.depends_on) ? cell.depends_on.map(String) : [],
-            agent_role: cell.agent_role ? String(cell.agent_role) : undefined,
-            inputs: Array.isArray(cell.inputs) ? cell.inputs.map(String) : [],
-            outputs: Array.isArray(cell.outputs) ? cell.outputs.map(String) : [],
-            reports_to: cell.reports_to ? String(cell.reports_to) : undefined
-        };
-    });
-    const rawDecisionPoint = payload.decision_point;
-    if (!rawDecisionPoint || typeof rawDecisionPoint !== 'object')
-        throw new Error('The live model returned no decision-point contract');
-    const decisionPoint = {
-        title: String(rawDecisionPoint.title || ''),
-        description: String(rawDecisionPoint.description || ''),
-        action: String(rawDecisionPoint.action || '')
     };
-    const rawBranches = Array.isArray(payload.branches) ? payload.branches : [];
-    if (isExplicitComparisonRequest(request) && rawBranches.length < 2)
-        throw new Error('The live model returned fewer than two requested experiment branches');
-    const branches = rawBranches.map((branch, index) => {
-        if (!branch || typeof branch !== 'object' || !branch.label || !branch.hypothesis || !Array.isArray(branch.cells) || !branch.cells.length) {
-            throw new Error(`The live model returned an incomplete experiment branch at position ${index + 1}`);
-        }
-        const cells = branch.cells.map((cell, cellIndex) => {
-            if (!cell || typeof cell !== 'object' || !cell.title || !cell.purpose || !cell.code) {
-                throw new Error(`The live model returned an incomplete branch cell at position ${cellIndex + 1}`);
+    try {
+        await Promise.race([
+            future.done,
+            new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Live planner timed out')), 30000))
+        ]);
+        if (kernelError)
+            throw new Error(kernelError);
+        const payload = parseKernelJson(output, 'The live planner');
+        if (!Array.isArray(payload.workflow) || !payload.workflow.length)
+            throw new Error('The live model returned no notebook cells');
+        const workflow = payload.workflow.map((cell, index) => {
+            if (!cell || typeof cell !== 'object' || !cell.id || !cell.title || !cell.purpose || !cell.code) {
+                throw new Error(`The live model returned an incomplete notebook cell at position ${index + 1}`);
             }
-            return { title: String(cell.title), purpose: String(cell.purpose), code: String(cell.code), agent_role: cell.agent_role ? String(cell.agent_role) : undefined, inputs: Array.isArray(cell.inputs) ? cell.inputs.map(String) : [], outputs: Array.isArray(cell.outputs) ? cell.outputs.map(String) : [] };
+            return {
+                id: String(cell.id), title: String(cell.title), purpose: String(cell.purpose), code: String(cell.code),
+                depends_on: Array.isArray(cell.depends_on) ? cell.depends_on.map(String) : [],
+                agent_role: cell.agent_role ? String(cell.agent_role) : undefined,
+                inputs: Array.isArray(cell.inputs) ? cell.inputs.map(String) : [],
+                outputs: Array.isArray(cell.outputs) ? cell.outputs.map(String) : [],
+                reports_to: cell.reports_to ? String(cell.reports_to) : undefined
+            };
         });
-        return {
-            label: String(branch.label), hypothesis: String(branch.hypothesis), code: cells[0].code,
-            cells
+        const rawDecisionPoint = payload.decision_point;
+        if (!rawDecisionPoint || typeof rawDecisionPoint !== 'object')
+            throw new Error('The live model returned no decision-point contract');
+        const decisionPoint = {
+            title: String(rawDecisionPoint.title || ''),
+            description: String(rawDecisionPoint.description || ''),
+            action: String(rawDecisionPoint.action || '')
         };
-    });
-    return { workflow, decisionPoint, branches };
+        const rawBranches = Array.isArray(payload.branches) ? payload.branches : [];
+        if (isExplicitComparisonRequest(request) && rawBranches.length < 2)
+            throw new Error('The live model returned fewer than two requested experiment branches');
+        const branches = rawBranches.map((branch, index) => {
+            if (!branch || typeof branch !== 'object' || !branch.label || !branch.hypothesis || !Array.isArray(branch.cells) || !branch.cells.length) {
+                throw new Error(`The live model returned an incomplete experiment branch at position ${index + 1}`);
+            }
+            const cells = branch.cells.map((cell, cellIndex) => {
+                if (!cell || typeof cell !== 'object' || !cell.title || !cell.purpose || !cell.code) {
+                    throw new Error(`The live model returned an incomplete branch cell at position ${cellIndex + 1}`);
+                }
+                return { title: String(cell.title), purpose: String(cell.purpose), code: String(cell.code), agent_role: cell.agent_role ? String(cell.agent_role) : undefined, inputs: Array.isArray(cell.inputs) ? cell.inputs.map(String) : [], outputs: Array.isArray(cell.outputs) ? cell.outputs.map(String) : [] };
+            });
+            return {
+                label: String(branch.label), hypothesis: String(branch.hypothesis), code: cells[0].code,
+                cells
+            };
+        });
+        return { workflow, decisionPoint, branches };
+    }
+    catch (error) {
+        throw new Error(kernelError || (error instanceof Error ? error.message : 'The live planner did not return a response'));
+    }
 }
 async function generateCellWithNotebookKernel(panel, request, cell, priorCellIds) {
     const kernel = await notebookKernel(panel, 'localized cell agent');
