@@ -66,6 +66,32 @@ class CellRevision:
 
 
 @dataclass(frozen=True)
+class CellClarification:
+    """A localized cell-agent question asked instead of guessing.
+
+    Returned by ``refine_cell`` when a refinement request is ambiguous in a way
+    that would change the cell's results. The cell is not modified; the user
+    picks one option and the View sends a second, answered refine request.
+    """
+
+    question: str
+    options: tuple[str, ...]
+
+
+CLARIFICATION_MIN_OPTIONS = 2
+CLARIFICATION_MAX_OPTIONS = 4
+CLARIFICATION_MAX_OPTION_LENGTH = 80
+
+
+def refinement_payload(result: CellRevision | CellClarification) -> dict[str, Any]:
+    """Serialize a refine result for the notebook View with an explicit kind."""
+
+    if isinstance(result, CellClarification):
+        return {"kind": "clarification", "question": result.question, "options": list(result.options)}
+    return {"kind": "revision", "code": result.code, "summary": result.summary}
+
+
+@dataclass(frozen=True)
 class WorkflowValidation:
     """Static notebook checks applied before cells reach a kernel."""
 
@@ -189,7 +215,9 @@ class LLMProvider(Protocol):
         cell: GeneratedCell,
         current_code: str,
         prior_cell_ids: list[str],
-    ) -> CellRevision:
+        clarification_question: str | None = None,
+        clarification_answer: str | None = None,
+    ) -> CellRevision | CellClarification:
         ...
 
     def respond_to_cell(
@@ -477,8 +505,14 @@ class DeterministicProvider:
         cell: GeneratedCell,
         current_code: str,
         prior_cell_ids: list[str],
+        clarification_question: str | None = None,
+        clarification_answer: str | None = None,
     ) -> CellRevision:
-        """Keep the deterministic control condition unchanged."""
+        """Keep the deterministic control condition unchanged.
+
+        The control provider never asks clarifying questions: a canned
+        question would be a fabricated response (see CONTRIBUTING.md).
+        """
 
         return CellRevision(
             code=current_code,
@@ -770,9 +804,40 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
         cell: GeneratedCell,
         current_code: str,
         prior_cell_ids: list[str],
-    ) -> CellRevision:
-        """Ask the localized agent for a reviewable revision to one cell."""
+        clarification_question: str | None = None,
+        clarification_answer: str | None = None,
+    ) -> CellRevision | CellClarification:
+        """Ask the localized agent for a reviewable revision to one cell.
 
+        On a first request the agent may instead return a ``CellClarification``
+        when the request is ambiguous in a result-changing way. Once the user
+        has answered (``clarification_answer`` is set), only code is accepted.
+        """
+
+        answered = bool(clarification_answer and clarification_answer.strip())
+        if answered:
+            response_contract = (
+                "The user has already answered your clarifying question. Return only "
+                "valid JSON with exactly a code string and a short summary. Do not ask "
+                "another question."
+            )
+        else:
+            response_contract = (
+                "Return only valid JSON. Normally return exactly a code string and a "
+                "short summary. Only when the request is ambiguous in a way where "
+                "reasonable interpretations would change the cell's results (for "
+                "example, dropping versus filling missing values), return instead "
+                "exactly a question string and an options list of "
+                f"{CLARIFICATION_MIN_OPTIONS} to {CLARIFICATION_MAX_OPTIONS} short, "
+                "distinct answers, and no code. Never ask about naming, style, or "
+                "anything you can decide without changing results."
+            )
+        clarification_context = (
+            f"Your clarifying question: {clarification_question or ''}\n"
+            f"User's answer: {clarification_answer}\n"
+            if answered
+            else ""
+        )
         response = self._chat_completion(
             messages=[
                 {
@@ -780,8 +845,7 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
                     "content": (
                         f"You are the localized {cell.agent_role} inside one Jupyter cell. "
                         "The global supervisor owns workflow order, dependencies, and approval. "
-                        "You may revise only this cell. Return only valid JSON with exactly "
-                        "a code string and a short summary. Preserve the cell's purpose, "
+                        f"You may revise only this cell. {response_contract} Preserve the cell's purpose, "
                         "declared inputs, declared outputs, and prior-cell dependencies. "
                         "Use only current notebook variables or prior cells. Do not download "
                         "data, read files, install packages, or pretend to execute code."
@@ -798,13 +862,20 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
                         f"Outputs: {', '.join(cell.outputs) or 'cell result'}\n"
                         f"Prior cells: {', '.join(prior_cell_ids) or 'none'}\n"
                         f"Current code:\n{current_code}\n\n"
-                        f"Requested refinement: {request}"
+                        f"Requested refinement: {request}\n"
+                        f"{clarification_context}"
                     ),
                 },
             ],
             structured=True,
         )
         payload = _parse_json_payload(response.choices[0].message.content or "{}")
+        if payload.get("question") not in (None, ""):
+            if answered:
+                raise ProviderError(
+                    "The localized cell agent asked another question instead of returning code"
+                )
+            return _clarification_from_payload(payload)
         code = payload.get("code")
         if not isinstance(code, str) or not code.strip():
             raise ProviderError("The localized cell agent returned no revised code")
@@ -895,6 +966,33 @@ def _parse_json_payload(raw: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ProviderError("The provider returned a non-object JSON proposal")
     return payload
+
+
+def _clarification_from_payload(payload: dict[str, Any]) -> CellClarification:
+    """Validate a model-proposed clarifying question; never invent one."""
+
+    question = payload.get("question")
+    if not isinstance(question, str) or not question.strip():
+        raise ProviderError("The localized cell agent returned an empty clarifying question")
+    raw_options = payload.get("options")
+    if not isinstance(raw_options, list):
+        raise ProviderError("The localized cell agent's question had no options list")
+    options: list[str] = []
+    for raw in raw_options:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ProviderError("The localized cell agent returned an empty answer option")
+        option = " ".join(raw.split())
+        if len(option) > CLARIFICATION_MAX_OPTION_LENGTH:
+            raise ProviderError("The localized cell agent returned an answer option that is too long")
+        if option.casefold() in (existing.casefold() for existing in options):
+            raise ProviderError("The localized cell agent returned duplicate answer options")
+        options.append(option)
+    if not CLARIFICATION_MIN_OPTIONS <= len(options) <= CLARIFICATION_MAX_OPTIONS:
+        raise ProviderError(
+            f"The localized cell agent must offer {CLARIFICATION_MIN_OPTIONS} to "
+            f"{CLARIFICATION_MAX_OPTIONS} answer options, not {len(options)}"
+        )
+    return CellClarification(question=question.strip(), options=tuple(options))
 
 
 def _normalize_plan(raw_plan: Any) -> dict[str, Any]:
