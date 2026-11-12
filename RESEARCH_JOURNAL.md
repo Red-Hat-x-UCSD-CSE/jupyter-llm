@@ -1046,3 +1046,57 @@ runtime-only notebook Secret was rotated without recording its value. The
 notebook pod was restarted and verified from inside the workbench: both the
 model listing and chat-completions endpoints returned HTTP 200. The
 credential-bearing Kubernetes apply annotation was removed after rotation.
+
+## 2026-11-11 — Cell agent asks before guessing
+
+### Intervention
+REFINE CELL previously always returned code, so an ambiguous request such as
+"handle the missing values" silently resolved a result-changing choice (drop
+versus fill). The localized cell agent may now return one clarifying question
+with 2–4 short options instead of a revision. The native cell is unchanged
+until the user picks an option; the second request carries the original
+instruction plus the chosen answer and must return a reviewable revision
+(APPLY / DISCARD as before). A second question is rejected as a provider
+error rather than shown.
+
+### Boundaries
+- Malformed questions (wrong option count, empty, duplicate, or over-long
+  options) are rejected, not repaired.
+- The deterministic control provider never asks; a canned question would be
+  a fabricated response.
+- Out of scope: free-text answers, multiple rounds, planner-level questions,
+  storing Q&A history.
+
+### Prompt evidence
+Tested only on `qwen2.5-coder:7b` via local Ollama (OpenAI-compatible API,
+JSON mode accepted) at temperature 0, with a small prompt set; three runs per
+request, which at temperature 0 are near-identical. This is indicative, not a
+measured rate.
+
+- A prose-only contract ("normally return code; only when ambiguous, return a
+  question") never asked: 0/9 ambiguous runs. The model picked a method itself
+  (e.g. `df.dropna()`), which is the behavior this change targets.
+- A contract that shows both JSON shapes and asks the model to decide whether
+  the request leaves open a result-changing method choice asked on 9/9
+  ambiguous runs and on 0/9 clear runs ("fill missing values with the column
+  median", "rename df to data", "add a comment explaining this cell").
+- Held-out requests with the adopted contract: 3/3 ambiguous requests asked
+  ("clean up the data", "remove the bad rows", "normalize the columns");
+  4/5 clear requests went straight to code ("add a comment explaining this",
+  "sort by column a", "drop column b", "show only the first 5 rows"). "convert
+  b to int" asked how to handle missing values first. That is arguably a real
+  result-changing choice (`astype(int)` fails on NaN), but the request was
+  intended as clear.
+
+### Limitations observed
+- An answer can still leave a choice open: after "Drop outliers" the model
+  chose the z-score rule itself. Option quality depends on the model.
+- Revised code used `np` and `stats` without importing them; the existing
+  workflow validator did not catch the missing imports.
+
+### Open questions
+- Does the over/under-asking balance hold on larger hosted models and at
+  non-zero temperature?
+- Should options be required to name a concrete method, and should
+  validation check for undefined names in revised code?
+- Should the Q&A be kept with the cell, alongside future version history?

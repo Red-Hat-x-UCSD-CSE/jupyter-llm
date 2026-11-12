@@ -188,6 +188,13 @@
 .aif-cell-agent-apply, .aif-cell-agent-discard { padding: 6px 9px; border-radius: 5px; font-size: 8px; font-weight: 800; cursor: pointer; }
 .aif-cell-agent-apply { border: 0; background: #338f66; color: #fff; }
 .aif-cell-agent-discard { border: 1px solid #b8c2cf; background: #fff; color: #667080; }
+/* Clarifying question (Fiona): shown instead of the revision preview. */
+.aif-cell-agent-clarify { box-sizing: border-box; width: 100%; margin-top: 8px; padding: 8px; border: 1px solid #d1c7ed; border-radius: 5px; background: #f7f4ff; }
+.aif-cell-agent-clarify-question { margin-top: 4px; color: #212630; font-size: 9px; font-weight: 600; line-height: 1.4; }
+.aif-cell-agent-clarify-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.aif-cell-agent-clarify-option { max-width: 100%; padding: 6px 9px; border: 1px solid #735cb8; border-radius: 5px; background: #fff; color: #735cb8; font: 700 8px Inter, sans-serif; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.aif-cell-agent-clarify-option:hover, .aif-cell-agent-clarify-option:focus { background: #f2edff; box-shadow: 0 0 0 2px #ece5ff; outline: none; }
+.aif-cell-agent-clarify-hint { margin-top: 7px; color: #667080; font-size: 8px; line-height: 1.4; }
 
 @keyframes aif-cell-arrive {
   from { opacity: 0; transform: translateY(12px); }

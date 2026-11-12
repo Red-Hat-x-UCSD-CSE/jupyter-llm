@@ -56,6 +56,15 @@ type Conversation = {
   plan?: { title?: string; steps?: string[] };
 };
 
+// What REFINE CELL can return: either reviewable code, or one clarifying
+// question when the request is ambiguous in a result-changing way.
+type CellRefinement =
+  | { kind: 'revision'; code: string; summary: string }
+  | { kind: 'clarification'; question: string; options: string[] };
+
+// The user's pick, sent back with the original instruction on the second request.
+type CellClarificationAnswer = { question: string; answer: string };
+
 function html(tag: string, className: string, text = ''): HTMLElement {
   const node = document.createElement(tag);
   node.className = className;
@@ -233,8 +242,9 @@ async function refineCellWithNotebookKernel(
   request: string,
   spec: CellAgentSpec,
   currentCode: string,
-  priorCellIds: string[]
-): Promise<{ code: string; summary: string }> {
+  priorCellIds: string[],
+  clarification?: CellClarificationAnswer
+): Promise<CellRefinement> {
   const kernel = await notebookKernel(panel, 'cell refinement');
   const cellPayload = {
     id: spec.id,
@@ -247,13 +257,13 @@ async function refineCellWithNotebookKernel(
     reports_to: spec.reports_to
   };
   const code = [
-    'from dataclasses import asdict',
     'import json',
     'from jupyter_ai_first.branches import GeneratedCell',
-    'from jupyter_ai_first.providers import build_provider',
+    'from jupyter_ai_first.providers import build_provider, refinement_payload',
     `cell = GeneratedCell(**json.loads(${JSON.stringify(JSON.stringify(cellPayload))}))`,
-    `revision = build_provider().refine_cell(request=${JSON.stringify(request)}, cell=cell, current_code=${JSON.stringify(currentCode)}, prior_cell_ids=${JSON.stringify(priorCellIds)})`,
-    'print(json.dumps(asdict(revision)))'
+    `clarification = json.loads(${JSON.stringify(JSON.stringify(clarification ?? null))}) or {}`,
+    `result = build_provider().refine_cell(request=${JSON.stringify(request)}, cell=cell, current_code=${JSON.stringify(currentCode)}, prior_cell_ids=${JSON.stringify(priorCellIds)}, clarification_question=clarification.get("question"), clarification_answer=clarification.get("answer"))`,
+    'print(json.dumps(refinement_payload(result)))'
   ].join('\n');
   let output = '';
   let kernelError = '';
@@ -269,12 +279,61 @@ async function refineCellWithNotebookKernel(
       new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Cell refinement timed out')), 30000))
     ]);
     if (kernelError) throw new Error(kernelError);
-    const payload = parseKernelJson(output, 'The localized cell refinement');
-    if (!payload.code || typeof payload.code !== 'string') throw new Error('The localized cell refinement returned no code');
-    return { code: payload.code, summary: String(payload.summary || 'Revision proposed for review.') };
+    const result = parseCellRefinement(parseKernelJson(output, 'The localized cell refinement'));
+    if (clarification && result.kind === 'clarification') throw new Error('The localized cell agent asked another question instead of returning code');
+    return result;
   } catch (error) {
     throw new Error(kernelError || (error instanceof Error ? error.message : 'The localized cell refinement did not return a response'));
   }
+}
+
+function parseCellRefinement(payload: any): CellRefinement {
+  if (payload?.kind === 'clarification') {
+    const question = typeof payload.question === 'string' ? payload.question.trim() : '';
+    const options = Array.isArray(payload.options) ? payload.options.filter((option: unknown) => typeof option === 'string' && option.trim()) : [];
+    // The Python provider already validates this; re-check so a malformed
+    // payload is reported as an error instead of rendering a broken question.
+    if (!question || options.length < 2 || options.length > 4 || options.length !== payload.options.length) {
+      throw new Error('The localized cell agent returned a malformed clarifying question');
+    }
+    return { kind: 'clarification', question, options };
+  }
+  if (!payload?.code || typeof payload.code !== 'string') throw new Error('The localized cell refinement returned no code');
+  return { kind: 'revision', code: payload.code, summary: String(payload.summary || 'Revision proposed for review.') };
+}
+
+// Fiona: the clarifying-question block of the cell agent panel. It only
+// renders the agent's question; decorateNotebookCells decides what an
+// answer does. Kept outside decorateNotebookCells to avoid merge conflicts.
+function buildClarificationBlock(): {
+  node: HTMLElement;
+  show: (question: string, options: string[], onAnswer: (answer: string) => void) => void;
+  hide: () => void;
+} {
+  const node = html('div', 'aif-cell-agent-clarify');
+  node.hidden = true;
+  const questionText = html('div', 'aif-cell-agent-clarify-question');
+  const optionRow = html('div', 'aif-cell-agent-clarify-options');
+  const hint = html('div', 'aif-cell-agent-clarify-hint', 'None of these? Type your own instruction above and click Refine.');
+  node.append(html('span', 'aif-cell-agent-kicker', 'AGENT QUESTION'), questionText, optionRow, hint);
+  const hide = (): void => {
+    node.hidden = true;
+    optionRow.replaceChildren();
+  };
+  const show = (question: string, options: string[], onAnswer: (answer: string) => void): void => {
+    questionText.textContent = question;
+    optionRow.replaceChildren(...options.map(option => {
+      const button = html('button', 'aif-cell-agent-clarify-option', option) as HTMLButtonElement;
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        hide();
+        onAnswer(option);
+      });
+      return button;
+    }));
+    node.hidden = false;
+  };
+  return { node, show, hide };
 }
 
 async function converseWithNotebookKernel(panel: NotebookPanel | null, request: string): Promise<Conversation> {
@@ -591,6 +650,7 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
     discardRevision.type = 'button';
     revisionControls.append(applyRevision, discardRevision);
     revision.append(revisionSummary, revisionPreview, revisionControls);
+    const clarify = buildClarificationBlock();
     let pendingRevision: { code: string; summary: string } | null = null;
     const askQuestion = async (): Promise<void> => {
       const text = question.value.trim() || `Explain what ${spec.title.toLowerCase()} is doing.`;
@@ -614,8 +674,10 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
         ask.disabled = false;
       }
     };
-    const refineCell = async (): Promise<void> => {
-      const text = question.value.trim() || 'Improve this cell while preserving its purpose, inputs, outputs, and notebook-native behavior.';
+    // `answered` is set only for the second request, after the user picks an
+    // option: it carries the original instruction so the input box can change.
+    const refineCell = async (answered?: CellClarificationAnswer & { request: string }): Promise<void> => {
+      const text = answered?.request || question.value.trim() || 'Improve this cell while preserving its purpose, inputs, outputs, and notebook-native behavior.';
       const currentCode = codeModel?.sharedModel?.getSource?.() || '';
       if (!currentCode.trim()) {
         response.hidden = false;
@@ -631,9 +693,21 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
       response.hidden = false;
       response.textContent = `${spec.agent_role} is reviewing this cell…`;
       revision.hidden = true;
-      onActivity(`Global supervisor ↔ ${spec.agent_role}: review requested for ${spec.title}`);
+      clarify.hide();
+      onActivity(answered
+        ? `Global supervisor ↔ ${spec.agent_role}: user answered "${answered.answer}" for ${spec.title}`
+        : `Global supervisor ↔ ${spec.agent_role}: review requested for ${spec.title}`);
       try {
-        pendingRevision = await refineCellWithNotebookKernel(panel, text, spec, currentCode, priorCellIds);
+        const result = await refineCellWithNotebookKernel(panel, text, spec, currentCode, priorCellIds, answered && { question: answered.question, answer: answered.answer });
+        if (result.kind === 'clarification') {
+          pendingRevision = null;
+          clarify.show(result.question, result.options, answer => void refineCell({ request: text, question: result.question, answer }));
+          response.textContent = 'The agent needs one decision before revising. The native cell is unchanged.';
+          state.textContent = 'QUESTION';
+          onActivity(`${spec.agent_role} → Global supervisor: clarifying question asked in ${spec.title}`);
+          return;
+        }
+        pendingRevision = result;
         revisionSummary.textContent = pendingRevision.summary;
         revisionPreview.textContent = pendingRevision.code;
         revision.hidden = false;
@@ -679,7 +753,7 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
       }
     });
     controls.append(question, ask, refine, branch);
-    agentPanel.append(header, contract, controls, response, revision);
+    agentPanel.append(header, contract, controls, response, clarify.node, revision);
     bar.append(toggle, agentPanel);
     // Anchor the companion to the cell root. Anchoring it to the input
     // wrapper makes the control inherit editor-specific geometry and can

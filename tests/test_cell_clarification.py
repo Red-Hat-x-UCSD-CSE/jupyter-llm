@@ -85,8 +85,9 @@ class CellClarificationTests(unittest.TestCase):
         _refine(provider)
 
         system = provider.calls[0][0]["content"]
-        self.assertIn("question string and an options list", system)
-        self.assertIn("Never ask about naming, style", system)
+        self.assertIn('Shape 2, a clarifying question: {"question"', system)
+        self.assertIn("you must use shape 2 and let the user choose", system)
+        self.assertIn("naming, style, formatting), use shape 1", system)
 
     def test_answer_is_sent_with_original_instruction_and_forbids_another_question(self):
         provider = _provider_replying({"code": "data = df.dropna()", "summary": "Dropped incomplete rows."})
@@ -104,7 +105,7 @@ class CellClarificationTests(unittest.TestCase):
         self.assertIn("Your clarifying question: Drop rows with missing values, or fill them?", user)
         self.assertIn("User's answer: Drop rows", user)
         self.assertIn("Do not ask another question", system)
-        self.assertNotIn("options list", system)
+        self.assertNotIn("Shape 2", system)
 
     def test_second_question_after_answer_is_rejected(self):
         provider = _provider_replying({"question": "Which rows?", "options": ["All", "Some"]})

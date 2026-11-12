@@ -822,15 +822,21 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
                 "another question."
             )
         else:
+            # Showing both reply shapes and an explicit decision step matters for
+            # small local models: with prose-only guidance, qwen2.5-coder:7b
+            # always picked a method itself (e.g. dropna) instead of asking.
             response_contract = (
-                "Return only valid JSON. Normally return exactly a code string and a "
-                "short summary. Only when the request is ambiguous in a way where "
-                "reasonable interpretations would change the cell's results (for "
-                "example, dropping versus filling missing values), return instead "
-                "exactly a question string and an options list of "
-                f"{CLARIFICATION_MIN_OPTIONS} to {CLARIFICATION_MAX_OPTIONS} short, "
-                "distinct answers, and no code. Never ask about naming, style, or "
-                "anything you can decide without changing results."
+                "Return only valid JSON in one of two shapes. "
+                'Shape 1, a revision: {"code": "...", "summary": "..."}. '
+                'Shape 2, a clarifying question: {"question": "...", "options": ["...", "..."]} '
+                f"with {CLARIFICATION_MIN_OPTIONS} to {CLARIFICATION_MAX_OPTIONS} short, "
+                "distinct options and no code. "
+                "Before writing code, decide: does the request leave open a choice "
+                "between methods that would give different results (for example, "
+                "dropping versus filling missing values, or which outlier rule to use)? "
+                "If yes, you must use shape 2 and let the user choose; do not pick for "
+                "them. If the request already states the method, or the choice cannot "
+                "change results (naming, style, formatting), use shape 1."
             )
         clarification_context = (
             f"Your clarifying question: {clarification_question or ''}\n"
