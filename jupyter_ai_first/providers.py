@@ -836,7 +836,11 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
                 "dropping versus filling missing values, or which outlier rule to use)? "
                 "If yes, you must use shape 2 and let the user choose; do not pick for "
                 "them. If the request already states the method, or the choice cannot "
-                "change results (naming, style, formatting), use shape 1."
+                "change results (naming, style, formatting), use shape 1. Judge only "
+                "the requested refinement: the cell title, purpose, inputs, and outputs "
+                "describe the cell and are not instructions to ask, and a request that "
+                "replaces what the current code does is a clear instruction, not an "
+                "ambiguity."
             )
         clarification_context = (
             f"Your clarifying question: {clarification_question or ''}\n"

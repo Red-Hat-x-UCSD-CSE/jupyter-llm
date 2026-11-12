@@ -1087,14 +1087,59 @@ measured rate.
   b to int" asked how to handle missing values first. That is arguably a real
   result-changing choice (`astype(int)` fails on NaN), but the request was
   intended as clear.
+- Browser testing found over-asking once the current code already differed
+  from the request (e.g. "fill missing values with the column median" on a
+  cell containing `df = df.dropna()`). Adding "judge only the requested
+  refinement; a request that replaces what the current code does is a clear
+  instruction" raised clear-request accuracy on planner cells from 9/12 to
+  11/12, with ambiguous requests unchanged at 11/12 (6 clear + 6 ambiguous
+  requests × 2 current-code contexts).
+
+### Browser test status (`make local` planner + Ollama for refine)
+- Criteria 1–3 pass: question and options shown with the cell unchanged;
+  choosing "Drop rows with missing values" produced a normal APPLY / DISCARD
+  revision that applied and ran.
+- Criterion 5: ASK AGENT, APPLY, and CREATE EXPERIMENT BRANCHES behave as
+  before. DISCARD still to be re-checked in the browser.
+- Typing a new instruction while a question is shown clears the question and
+  sends a fresh request (the hint-line path).
+- **Criterion 4 fails on user-authored cells (known issue, not fixed here).**
+  Cells without planner metadata get `genericCellAgentSpec`, whose purpose
+  reads "Ask about this cell in its current notebook context before changing
+  or running it." The 7B model treats that as an instruction: 0/12 clear
+  requests went straight to code. Replacing only the purpose with a neutral
+  description gave 4/4; the prompt sentence above did not help (still 0/12).
+  The same text also skews ASK AGENT: asked "what does this cell do?" about
+  `df = df.dropna()`, it answered that the cell "is designed to ask the user
+  about the current cell's context." The default purpose is shared code used
+  by ASK AGENT, so changing it is left for a team decision.
 
 ### Limitations observed
 - An answer can still leave a choice open: after "Drop outliers" the model
   chose the z-score rule itself. Option quality depends on the model.
 - Revised code used `np` and `stats` without importing them; the existing
   workflow validator did not catch the missing imports.
+- Answers can still produce code that fails the cell's declared contract. On
+  a planner cell (inputs `data` → outputs `df`), every "Fill …" answer came
+  back as `df.fillna(..., inplace=True)`, which does not assign `df` and was
+  rejected by the existing validator; "Drop rows" returned `df = df.dropna()`,
+  which passes but drops the declared input `data` (it fails with NameError
+  after a kernel restart).
+- Choosing an option hides the question. If the answered request then fails,
+  the user must refine again to see the question; re-showing it on failure is
+  a possible follow-up.
+
+### Local testing notes (outside this change)
+- With qwen2.5-coder:7b the live planner proposal took about 81 s, beyond the
+  30 s limit in the View, so `make local-live` could not create cells. Cells
+  were created with `make local`, then refine was pointed at Ollama by setting
+  `AI_FIRST_MODEL_*` in the notebook kernel.
+- pandas is not a project dependency, and building the lab extension on
+  macOS Python 3.13 needed `SSL_CERT_FILE="$(python -m certifi)"`.
 
 ### Open questions
+- Should the generic cell purpose be a neutral description, given that it
+  affects both REFINE CELL and ASK AGENT?
 - Does the over/under-asking balance hold on larger hosted models and at
   non-zero temperature?
 - Should options be required to name a concrete method, and should
