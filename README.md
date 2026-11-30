@@ -27,8 +27,10 @@ make local
 
 See [Local development](docs/LOCAL_DEVELOPMENT.md) for the deterministic
 control condition, optional OpenAI-compatible endpoint, extension rebuild loop,
-and contributor boundaries. OpenShift is required only for RHOAI image,
-inference-route, and deployed end-to-end validation.
+and contributor boundaries. See [Contributing](CONTRIBUTING.md) for the
+fork-and-pull workflow used by the private upstream repository. OpenShift is
+required only for RHOAI image, inference-route, and deployed end-to-end
+validation.
 
 Set `AI_FIRST_MODEL_ENDPOINT`, `AI_FIRST_MODEL_NAME`, and
 `AI_FIRST_MODEL_API_KEY` to enable a live OpenAI-compatible chat-completions
