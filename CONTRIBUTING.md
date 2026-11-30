@@ -4,6 +4,58 @@ This repository is a research prototype exploring a Jupyter-native global
 supervisor and localized cell companions. Contributions should preserve
 ordinary Jupyter execution, editing, output, and provenance semantics.
 
+## GitHub collaboration workflow
+
+`Red-Hat-x-UCSD-CSE/jupyter-llm` is the private upstream repository. Contributors
+do not push directly to it. Use the fork-and-pull workflow:
+
+1. Fork the upstream repository to your personal GitHub account.
+2. Clone your fork and add the upstream repository as `upstream`:
+
+   ```bash
+   git clone https://github.com/<your-github-user>/jupyter-llm.git
+   cd jupyter-llm
+   git remote add upstream https://github.com/Red-Hat-x-UCSD-CSE/jupyter-llm.git
+   ```
+
+3. Start each change from an up-to-date `upstream/main`:
+
+   ```bash
+   git fetch upstream
+   git switch main
+   git merge --ff-only upstream/main
+   git switch -c <type>/<short-description>
+   ```
+
+   Use a descriptive branch name such as `feature/cell-companion-refinement`,
+   `fix/provider-json-error`, or `docs/local-contributor-workflow`.
+4. Make and test the change locally.
+5. Push the feature branch to your fork, never to the upstream repository:
+
+   ```bash
+   git push -u origin <type>/<short-description>
+   ```
+
+6. Open a pull request from your fork's branch into
+   `Red-Hat-x-UCSD-CSE/jupyter-llm:main`. Complete the pull-request template,
+   describe the research or implementation impact, and include verification
+   results or screenshots when the UI changes.
+7. Address review feedback with additional commits on the same branch. A
+   maintainer merges the approved pull request into `main`.
+
+Keep your fork current after a merge:
+
+```bash
+git fetch upstream
+git switch main
+git merge --ff-only upstream/main
+git push origin main
+```
+
+The upstream repository is configured so collaborators retain issue and
+pull-request participation without upstream push access. Do not request or
+share cluster credentials to bypass this workflow.
+
 ## Development loop
 
 1. Read `RESEARCH_PROTOCOL.md`, `docs/KAGGLE_NOTEBOOK_CADENCE.md`, and
