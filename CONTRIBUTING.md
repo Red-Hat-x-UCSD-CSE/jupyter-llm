@@ -6,7 +6,7 @@ ordinary Jupyter execution, editing, output, and provenance semantics.
 
 ## GitHub collaboration workflow
 
-`Red-Hat-x-UCSD-CSE/jupyter-llm` is the private upstream repository. Contributors
+`Red-Hat-x-UCSD-CSE/jupyter-llm` is the upstream repository. Contributors
 do not push directly to it. Use the fork-and-pull workflow:
 
 1. Fork the upstream repository to your personal GitHub account.
