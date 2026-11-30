@@ -28,7 +28,7 @@ make local
 See [Local development](docs/LOCAL_DEVELOPMENT.md) for the deterministic
 control condition, optional OpenAI-compatible endpoint, extension rebuild loop,
 and contributor boundaries. See [Contributing](CONTRIBUTING.md) for the
-fork-and-pull workflow used by the private upstream repository. OpenShift is
+fork-and-pull workflow used by the upstream repository. OpenShift is
 required only for RHOAI image, inference-route, and deployed end-to-end
 validation.
 
