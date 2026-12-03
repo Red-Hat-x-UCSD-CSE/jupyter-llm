@@ -1287,3 +1287,92 @@ inactive VIEW and FORK buttons.
 - Run records are per page session. After a reload, cells show as needing a run.
 - The run action covers generated cells only, not hand-written cells.
 - Approved steps still cannot be revised from the plan page.
+
+## 2026-12-02 — Decision checkpoints, step alternatives, and a plan panel
+
+### Decision
+Feedback from the 2026-11-24 meeting: the version tree behaved like a stack,
+saving after every cell creation, run, and "save before" moment. A checkpoint
+is now saved only when something is decided: a plan approved or revised, a
+revision applied, a review outcome chosen, or a step alternative added or
+picked. Creating and running cells update the current checkpoint instead.
+Switching moves the "you are here" marker; unsaved hand edits become one
+"Edits before switching" checkpoint, and "restore as new" was removed.
+
+Each step now keeps up to 5 alternatives (A–E). The planner's first cell is
+A; the plan panel's **+** adds one from the cell agent ("Ask AI for another
+approach") or a copy to edit ("Write my own"); a review that keeps both
+outcomes adds one. A hand edit changes the alternative in use rather than
+creating one. A step warns ("Built on ① A, now using ① B") when an upstream
+step's alternative differs from the one its code was written against; it is
+not rewritten.
+
+A docked plan panel beside the notebook lists the approved steps with status,
+alternatives, and GO TO CELL. Each generated cell has a header naming its
+step (`① Load Data · — → scores`); hovering a cell highlights its step and
+hovering a step highlights and scrolls to its cell.
+
+### Verification
+- `make test` passed with 129 tests and 19 subtests (15 new history tests).
+- Browser test with the scripted planner: approving a plan, creating 3 cells
+  one at a time, and running cells twice left 1 checkpoint (previously one per
+  cell plus one per run). Adding and choosing an alternative each added one.
+  A hand edit followed by a switch added one "Edits before switching"
+  checkpoint. History and alternatives survived a reload.
+- With `qwen2.5-coder:7b` via Ollama: a 3-step live plan; "Ask AI for another
+  approach" on Compute Average returned a different implementation (B), and
+  the downstream print step showed the warning. With Ollama stopped, the panel
+  reported the connection error and added no alternative or checkpoint.
+
+### Limitations and open questions
+- Histories saved in the previous format are cleared with a notice, not
+  converted.
+- At the 5-alternative limit, a review's revision updates the current
+  alternative instead of adding one. Alternatives cannot be deleted.
+- An alternative's code is not checked against its neighbors; qwen's B for
+  Compute Average used `np` without importing it.
+- Fiona's option cards and step alternatives are independent. Should her
+  unchosen options become alternatives?
+
+### Follow-up (same day): switching fixes from user testing
+- Switching to a version rebuilt its missing cells in reverse order (① ③ ②):
+  cells inserted in one notebook transaction were not yet visible when the
+  next position was computed. Positions are now counted once, and reordering
+  runs in a second transaction. Verified by repeating the user's steps.
+- A user left hand edits on a branch, switched away and back, and thought
+  the work was lost: it was in the "Edits before switching" child. Those
+  entries are now named "v15 + your edits", and switching to a version that
+  has one says where the edits are.
+- Toggling A ↔ B to compare made one version per click (seven in one test
+  session). A switch right after another switch, with nothing else changed,
+  now updates that version instead. Adding an alternative still always adds one.
+- Alternatives can be removed (× on hover). Removing changes only the list,
+  not the notebook or history; versions that used it keep their own code.
+  The one in use and the last one cannot be removed, and letters are not
+  reused (after removing B, the next is C).
+- The ⚠ warning was information with no next step. It now offers RERUN FROM
+  HERE (run the changed step and everything after it) and CHECK DOWNSTREAM
+  (the existing downstream impact review, with the code the step was written
+  for as "before" and the code in use as "after").
+- A Save checkpoint button saves current edits as a version ("Saved by you")
+  when something changed.
+- The global prompt could not be typed into once cells existed: the
+  notebook's keydown handler moved focus to the active cell on every key.
+  Present on main as well; the prompt now keeps its key and mouse events.
+- qwen 7B's "another approach" for Compute Average used `np.mean` with no
+  import, so alternative B failed with NameError. The refine instructions now
+  ask for imports, and as a safety net the kernel adds imports for a short list
+  of conventional aliases (np, pd, plt, sns, math, statistics, random) when the
+  code uses one that neither the cell nor the notebook defines. The summary
+  says what was added. Applies to REFINE CELL as well (same function).
+- Wording pass for new users. Two words instead of five: "version" (a saved
+  point; Save checkpoint is now Save version) and "approach" (A/B/C for one
+  step). The full-page plan is the "High-level planner"; the side panel is the
+  "Sequence". Opening the planner page or Versions hides the Sequence panel,
+  which comes back on return, so the steps are never shown twice.
+  Chips say where an approach came from; the warning says cause and next step
+  (RERUN TO CHECK / ASK AI TO ADAPT IT); cell headers read "uses … · makes …";
+  status chips explain why a run is needed; a one-time hint explains the panel;
+  "Global supervisor:" prefixes are gone from status messages (the agent is
+  called the High-level planner in handoff messages). Caps buttons unchanged:
+  that is app-wide style, to raise with the team.

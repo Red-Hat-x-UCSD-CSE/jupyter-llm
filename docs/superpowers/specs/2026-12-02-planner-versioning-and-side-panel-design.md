@@ -1,6 +1,6 @@
 # Planner versioning rethink + plan side panel — design
 
-Date: 2026-12-02 · Owner: Callie (high-level planner) · Status: draft for approval
+Date: 2026-12-02 · Owner: Callie (high-level planner) · Status: approved 2026-12-02, implemented
 
 ## Why
 
@@ -52,6 +52,11 @@ a time). A keeps the hover line from B as the cell header.
 ## Design
 
 ### Data model (replaces schema 1; old histories are discarded, not migrated)
+
+> **As built:** checkpoints keep the existing `plan` + `cells` snapshot (cells
+> already hold per-step code and output) under the key `versions`, plus a
+> `choices` map. This kept checkout code unchanged. The sketch below shows the
+> intent.
 
 ```
 tree = {
@@ -172,7 +177,7 @@ entries). Source files merged cleanly and typecheck.
 ## Left to the builder (my calls, flagged)
 
 - Max alternatives per step: 5 (my call; + is disabled at 5 with a note).
-- Alternative letters never reused after deletion; no delete in this round.
+- Alternative letters never reused after deletion (removal added later; see addendum 2).
 - Panel width 320 px, collapsible (my call).
 - Cell creation during "Next step" mode updates the latest checkpoint in place
   rather than adding nodes (my call; keeps one node per approval).
@@ -182,3 +187,33 @@ entries). Source files merged cleanly and typecheck.
 - Should Fiona's unchosen options become step alternatives? (Talk to Fiona.)
 - What did Coblenz mean by "in scope"?
 - Should the + tree eventually show alternatives as a visual tree per step?
+
+## Addendum (2026-12-02): side panel as a connected path
+
+Approved in chat after the first build. The panel's steps render as connected
+cards in plan order, like the planner graph, with chips, +, GO TO CELL and
+warnings unchanged inside each card.
+
+- The connector between neighboring cards is labelled with the upper step's
+  outputs that the lower step lists as inputs; if none overlap, the upper
+  step's outputs; if it has none, an unlabelled line.
+- Steps not yet created stay in the path, greyed.
+- Only neighboring steps are connected; skip-level dependencies are not drawn
+  (the ⚠ warnings still cover them).
+- Cards reuse the planner card look (border #d1dbe8, radius 9px). No
+  "needs · gives" line on cards (cell headers show it).
+- Not in scope: alternatives as side branches (option B); the full-page Plan view.
+
+## Addendum 2 (2026-12-02): folding switches, removal, warning actions
+
+Approved in chat after testing.
+
+- Back-to-back alternative switches with nothing else changed update one
+  version instead of adding one each. Adding an alternative always adds one.
+- Alternatives can be removed (× on hover, no undo: older versions keep the
+  code). Not the one in use, not the last one. No version is created. Letters
+  are not reused.
+- The ⚠ warning offers RERUN FROM HERE and CHECK DOWNSTREAM (the existing
+  impact review, "before" = the code the step was written for).
+- A Save checkpoint button in the nav bar saves edits as "Saved by you" when
+  something changed.
