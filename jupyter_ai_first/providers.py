@@ -537,6 +537,18 @@ class OpenAICompatibleProvider:
         self.model = model
         self.json_mode = os.getenv("AI_FIRST_JSON_MODE", "auto").lower()
 
+    def complete_json(self, *, system: str, user: str) -> dict[str, Any]:
+        """Ask for one JSON object, normalizing transport failures."""
+
+        try:
+            response = self._chat_completion(
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                structured=True,
+            )
+        except Exception as error:
+            raise ProviderError(f"Live provider request failed ({type(error).__name__}): {error}") from error
+        return _parse_json_payload(response.choices[0].message.content or "{}")
+
     def _chat_completion(self, *, messages: list[dict[str, str]], structured: bool = False) -> Any:
         """Call a compatible chat endpoint while tolerating limited JSON support.
 

@@ -1,11 +1,18 @@
 import { JupyterFrontEnd, JupyterFrontEndPlugin } from '@jupyterlab/application';
-import { NotebookPanel } from '@jupyterlab/notebook';
+import { NotebookActions, NotebookPanel } from '@jupyterlab/notebook';
 import { Widget } from '@lumino/widgets';
+
+import { createImpactWorkspace, ImpactGraph, ImpactResultRow } from './impactWorkspace';
+import { CellRun, computeStepStatuses, TrackedCell } from './planStatus';
+import { ApprovedRevision, createPlanWorkspace, DecisionPoint, PlanDraft, PlanEffects, PlanMode, PlanOverview, PlanStep } from './planWorkspace';
+import { createVersionManager, SavedVersion, VersionCell, VersionPlan, VersionResult } from './versioning';
 
 import '../style/index.css';
 
 const PLUGIN_ID = 'jupyter-ai-first:global-prompt';
 const EXPERIMENT_NOTEBOOK = 'ai_first_blank.ipynb';
+// Local models can need over a minute, including loading into memory.
+const MODEL_TIMEOUT_MS = 180000;
 
 type Branch = {
   label: string;
@@ -64,6 +71,52 @@ type CellRefinement =
 
 // The user's pick, sent back with the original instruction on the second request.
 type CellClarificationAnswer = { question: string; answer: string };
+
+// A branch the planner can run and compare (jupyter_ai_first/planner_review.py).
+type ComparableBranch = {
+  id: string;
+  label: string;
+  hypothesis: string;
+  cells: Array<Record<string, unknown> & { title: string; code: string }>;
+};
+
+type PlannerReview = {
+  requires_review: boolean;
+  reason: string;
+  changed_names: string[];
+  affected_cells: Array<{ id: string; title: string }>;
+  base_code: string;
+  candidate_code: string;
+  summary: string;
+  compare_names: string[];
+  branches: ComparableBranch[];
+  cell_managed: boolean;
+  graph: ImpactGraph;
+};
+
+type BranchOutput = { type: string; summary: string };
+type ComparisonRow = {
+  name: string;
+  state: 'same' | 'different' | 'unknown' | 'unavailable' | 'only_left' | 'only_right';
+  left: BranchOutput | null;
+  right: BranchOutput | null;
+};
+type BranchComparison = {
+  runs: Array<{ id: string; label: string; status: string; error: string | null }>;
+  comparisons: Record<string, ComparisonRow[]>;
+};
+
+// The contract between a cell agent and the planner. The planner decides; the
+// cell stays the only place that writes its own source.
+type PlannerHandoff = {
+  title: string;
+  cellId: string;
+  request: string;
+  review: PlannerReview;
+  finalize: (choice: 'keep' | 'revision' | 'branch') => boolean;
+  onCancelled: () => void;
+};
+
 
 function html(tag: string, className: string, text = ''): HTMLElement {
   const node = document.createElement(tag);
@@ -145,7 +198,7 @@ async function proposeWithNotebookKernel(panel: NotebookPanel | null, request: s
   try {
     await Promise.race([
       future.done,
-      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Live planner timed out')), 30000))
+      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Live planner timed out')), MODEL_TIMEOUT_MS))
     ]);
     if (kernelError) throw new Error(kernelError);
     const payload = parseKernelJson(output, 'The live planner');
@@ -226,7 +279,7 @@ async function generateCellWithNotebookKernel(panel: NotebookPanel | null, reque
   try {
     await Promise.race([
       future.done,
-      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Localized cell agent timed out')), 30000))
+      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Localized cell agent timed out')), MODEL_TIMEOUT_MS))
     ]);
     if (kernelError) throw new Error(kernelError);
     const payload = parseKernelJson(output, 'The localized cell agent');
@@ -276,7 +329,7 @@ async function refineCellWithNotebookKernel(
   try {
     await Promise.race([
       future.done,
-      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Cell refinement timed out')), 30000))
+      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Cell refinement timed out')), MODEL_TIMEOUT_MS))
     ]);
     if (kernelError) throw new Error(kernelError);
     const result = parseCellRefinement(parseKernelJson(output, 'The localized cell refinement'));
@@ -355,7 +408,7 @@ async function converseWithNotebookKernel(panel: NotebookPanel | null, request: 
   try {
     await Promise.race([
       future.done,
-      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Supervisor timed out')), 15000))
+      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Supervisor timed out')), MODEL_TIMEOUT_MS))
     ]);
     if (kernelError) throw new Error(kernelError);
     const parsed = parseKernelJson(output, 'The global supervisor');
@@ -512,7 +565,7 @@ async function respondWithNotebookKernel(panel: NotebookPanel | null, spec: Cell
   try {
     await Promise.race([
       future.done,
-      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Cell agent timed out')), 15000))
+      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Cell agent timed out')), MODEL_TIMEOUT_MS))
     ]);
     if (kernelError) throw new Error(kernelError);
     const payload = parseKernelJson(output, 'The cell agent');
@@ -523,9 +576,73 @@ async function respondWithNotebookKernel(panel: NotebookPanel | null, spec: Cell
   }
 }
 
-async function executeBranchesInParallel(panel: NotebookPanel | null, branches: Branch[]): Promise<string> {
-  const kernel = await notebookKernel(panel, 'branch execution');
-  const payload = branches.map((branch, index) => ({
+// Calls planner_review as one expression with no history, so planner work
+// leaves no helper names or execution counts in the user's notebook.
+async function callPlannerReview(panel: NotebookPanel | null, entryPoint: string, request: unknown, purpose: string, timeoutMs: number, moduleName = 'planner_review'): Promise<any> {
+  const kernel = await notebookKernel(panel, purpose);
+  const code = `__import__('jupyter_ai_first.${moduleName}', fromlist=['_']).${entryPoint}(${JSON.stringify(JSON.stringify(request))})`;
+  let output = '';
+  let kernelError = '';
+  const future = kernel.requestExecute({ code, store_history: false }) as any;
+  future.onIOPub = (message: any) => {
+    if (message.header?.msg_type === 'stream') output += message.content?.text || '';
+    if (message.header?.msg_type === 'error') kernelError = `${message.content?.ename || 'Kernel error'}: ${message.content?.evalue || ''}`;
+  };
+  await Promise.race([
+    future.done,
+    new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error(`The ${purpose} timed out`)), timeoutMs))
+  ]);
+  if (kernelError) throw new Error(kernelError);
+  return parseKernelJson(output, `The ${purpose}`);
+}
+
+function isVersionedCell(model: any): boolean {
+  const metadata = model?.metadata;
+  const value = typeof metadata?.get === 'function' ? metadata.get('aif') : metadata?.aif;
+  return Boolean(value && typeof value === 'object' && value.id && !value.branch);
+}
+
+function downstreamCellsAfter(panel: NotebookPanel | null, cellModel: any): Array<{ id: string; title: string; code: string; managed: boolean }> {
+  const widgets = ((panel?.content as any)?.widgets || []) as any[];
+  const codeModels = widgets.map(widget => widget?.model).filter(model => model?.type === 'code');
+  const position = codeModels.indexOf(cellModel);
+  if (position < 0) return [];
+  return codeModels.slice(position + 1).map((model, offset) => {
+    const metadata = model.metadata;
+    const value = typeof metadata?.get === 'function' ? metadata.get('aif') : metadata?.aif;
+    const number = position + offset + 2;
+    return {
+      id: value && typeof value === 'object' && value.id ? String(value.id) : `cell-${number}`,
+      title: value && typeof value === 'object' && value.title ? String(value.title) : `Notebook cell ${number}`,
+      code: String(model.sharedModel?.getSource?.() || ''),
+      managed: isVersionedCell(model)
+    };
+  });
+}
+
+function assessRevisionWithNotebookKernel(
+  panel: NotebookPanel | null,
+  spec: CellAgentSpec,
+  currentCode: string,
+  revision: { code: string; summary: string },
+  downstream: Array<{ id: string; title: string; code: string; managed: boolean }>,
+  cellManaged: boolean
+): Promise<PlannerReview> {
+  return callPlannerReview(panel, 'assess_revision_in_notebook', {
+    cell: {
+      id: spec.id, title: spec.title, purpose: spec.purpose, code: currentCode,
+      agent_role: spec.agent_role, inputs: spec.inputs, outputs: spec.outputs, reports_to: spec.reports_to
+    },
+    current_code: currentCode,
+    candidate_code: revision.code,
+    summary: revision.summary,
+    downstream,
+    cell_managed: cellManaged
+  }, 'planner reassessment', MODEL_TIMEOUT_MS);
+}
+
+function comparableBranches(branches: Branch[]): ComparableBranch[] {
+  return branches.map((branch, index) => ({
     id: `branch-${index + 1}`,
     label: branch.label,
     hypothesis: branch.hypothesis,
@@ -539,48 +656,139 @@ async function executeBranchesInParallel(panel: NotebookPanel | null, branches: 
       outputs: cell.outputs || []
     }))
   }));
-  const serialized = JSON.stringify(JSON.stringify(payload));
-  const code = [
-    'import json',
-    'from concurrent.futures import ThreadPoolExecutor',
-    'from jupyter_ai_first.branches import GeneratedCell, ImplementationBranch',
-    'from jupyter_ai_first.execution import JupyterBranchExecutor, capture_ipython_context',
-    `raw = json.loads(${serialized})`,
-    'required = sorted({name for branch in raw for cell in branch["cells"] for name in cell.get("inputs", []) if name.isidentifier()})',
-    'missing = [name for name in required if name not in get_ipython().user_ns]',
-    'if missing:',
-    '    raise NameError("Run the shared notebook preparation first; missing context: " + ", ".join(missing))',
-    'bootstrap = capture_ipython_context(required).bootstrap_code if required else None',
-    'executor = JupyterBranchExecutor(bootstrap_code=bootstrap)',
-    'branch_objects = [ImplementationBranch(id=item["id"], label=item["label"], hypothesis=item["hypothesis"], cells=[GeneratedCell(**cell) for cell in item["cells"]]) for item in raw]',
-    'def run(branch):',
-    '    return branch.id, executor.execute_branch(branch.cells)',
-    'with ThreadPoolExecutor(max_workers=max(1, len(branch_objects))) as pool:',
-    '    results = dict(pool.map(run, branch_objects))',
-    'print(json.dumps({"branch_count": len(results), "completed": list(results)}))'
-  ].join('\n');
-  let output = '';
-  let kernelError = '';
-  const future = kernel.requestExecute({ code }) as any;
-  future.onIOPub = (message: any) => {
-    if (message.header?.msg_type === 'stream') output += message.content?.text || '';
-    if (message.header?.msg_type === 'execute_result') output += message.content?.data?.['text/plain'] || '';
-    if (message.header?.msg_type === 'error') kernelError = `${message.content?.ename || 'Kernel error'}: ${message.content?.evalue || ''}`;
-  };
-  try {
-    await Promise.race([
-      future.done,
-      new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Parallel branch execution timed out')), 120000))
-    ]);
-    if (kernelError) throw new Error(kernelError);
-    const result = parseKernelJson(output, 'Parallel branch execution');
-    return `${result.branch_count || branches.length} isolated branch kernels completed: ${(result.completed || []).join(', ')}.`;
-  } catch (error) {
-    return `Branch execution did not complete: ${error instanceof Error ? error.message : 'the kernel returned an unknown error'}`;
-  }
 }
 
-function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec[], onActivity: (message: string) => void, onBranchRequest?: (spec: CellAgentSpec) => void): void {
+const COMPARISON_STATE_LABELS: Record<ComparisonRow['state'], string> = {
+  same: 'SAME',
+  different: 'DIFFERENT',
+  unknown: 'NOT COMPARABLE',
+  unavailable: 'NOT AVAILABLE',
+  only_left: 'LEFT ONLY',
+  only_right: 'RIGHT ONLY'
+};
+
+// Side-by-side view of two branches: code first, then real outputs after an
+// explicit run in isolated kernels. Nothing here writes to the notebook.
+function buildBranchComparison(
+  panel: NotebookPanel | null,
+  branches: ComparableBranch[],
+  names: string[],
+  onActivity: (message: string) => void,
+  onChoose?: (branch: ComparableBranch) => void,
+  onResults?: (rows: ComparisonRow[]) => void
+): HTMLElement {
+  const node = html('div', 'aif-compare-view');
+  const toolbar = html('div', 'aif-compare-toolbar');
+  const picker = (selected: number, label: string): HTMLSelectElement => {
+    const select = document.createElement('select');
+    select.className = 'aif-compare-select';
+    select.setAttribute('aria-label', label);
+    branches.forEach((branch, index) => {
+      const option = document.createElement('option');
+      option.value = String(index);
+      option.textContent = branch.label;
+      option.selected = index === selected;
+      select.append(option);
+    });
+    return select;
+  };
+  const leftPicker = picker(0, 'Left branch');
+  const rightPicker = picker(Math.min(1, branches.length - 1), 'Right branch');
+  const run = html('button', 'aif-branch-run', 'RUN SIDE BY SIDE') as HTMLButtonElement;
+  run.type = 'button';
+  const runStatus = html('span', 'aif-branch-run-status', 'Runs on copies of notebook values in isolated kernels.');
+  if (branches.length > 2) toolbar.append(leftPicker, html('span', 'aif-compare-vs', 'vs'), rightPicker);
+  toolbar.append(run, runStatus);
+  const columns = html('div', 'aif-compare-columns');
+  const results = html('div', 'aif-compare-results');
+  node.append(toolbar, columns, results);
+
+  let comparison: BranchComparison | null = null;
+  const selected = (): [ComparableBranch, ComparableBranch] => [branches[Number(leftPicker.value)], branches[Number(rightPicker.value)]];
+
+  const renderResults = (): void => {
+    results.replaceChildren();
+    if (!comparison) return;
+    const [left, right] = selected();
+    if (left.id === right.id) {
+      results.append(html('div', 'aif-compare-note', 'Choose two different branches to compare.'));
+      return;
+    }
+    [left, right].forEach(branch => {
+      const failed = comparison?.runs.find(item => item.id === branch.id && item.status !== 'ok');
+      if (failed) results.append(html('div', 'aif-compare-error', `${branch.label} did not finish: ${failed.error || 'unknown error'}`));
+    });
+    const rows = comparison.comparisons[`${left.id}|${right.id}`] || [];
+    if (!rows.length) {
+      results.append(html('div', 'aif-compare-note', 'These branches produced no comparable named outputs.'));
+      return;
+    }
+    const table = document.createElement('table');
+    table.className = 'aif-compare-table';
+    const head = document.createElement('tr');
+    ['Output', left.label, right.label, 'Result'].forEach(title => head.append(html('th', '', title)));
+    table.append(head);
+    rows.forEach(row => {
+      const tr = document.createElement('tr');
+      const value = (output: BranchOutput | null): HTMLElement => {
+        const cell = html('td', '');
+        cell.append(html('pre', 'aif-compare-value', output ? output.summary : '—'));
+        return cell;
+      };
+      const state = html('td', '');
+      state.append(html('span', `aif-compare-state aif-compare-state-${row.state}`, COMPARISON_STATE_LABELS[row.state]));
+      tr.append(html('td', 'aif-compare-name', row.name), value(row.left), value(row.right), state);
+      table.append(tr);
+    });
+    results.append(table);
+  };
+
+  const renderColumns = (): void => {
+    columns.replaceChildren(...selected().map(branch => {
+      const column = html('article', 'aif-compare-column');
+      const code = html('pre', 'aif-compare-code', branch.cells.map(cell => `# ${cell.title}\n${cell.code}`).join('\n\n'));
+      column.append(html('strong', 'aif-compare-title', branch.label), html('p', 'aif-compare-hypothesis', branch.hypothesis), code);
+      if (onChoose) {
+        const choose = html('button', 'aif-compare-choose', `USE “${branch.label}”`) as HTMLButtonElement;
+        choose.type = 'button';
+        choose.addEventListener('click', () => onChoose(branch));
+        column.append(choose);
+      }
+      return column;
+    }));
+    renderResults();
+  };
+
+  leftPicker.addEventListener('change', renderColumns);
+  rightPicker.addEventListener('change', renderColumns);
+  run.addEventListener('click', async () => {
+    run.disabled = true;
+    run.textContent = 'RUNNING…';
+    runStatus.textContent = 'The branch kernels are executing independently…';
+    onActivity('Global supervisor → branch kernels: side-by-side run requested.');
+    try {
+      comparison = await callPlannerReview(panel, 'compare_branches_in_notebook', { branches, names }, 'branch comparison', 120000) as BranchComparison;
+      const finished = comparison.runs.filter(item => item.status === 'ok').length;
+      runStatus.textContent = `${finished} of ${comparison.runs.length} branches finished.`;
+      onActivity(`Global supervisor ← branch kernels: ${runStatus.textContent}`);
+      renderResults();
+      const [left, right] = selected();
+      onResults?.(comparison.comparisons[`${left.id}|${right.id}`] || []);
+    } catch (error) {
+      comparison = null;
+      results.replaceChildren();
+      runStatus.textContent = `Comparison unavailable; the notebook is unchanged${error instanceof Error ? `: ${error.message}` : '.'}`;
+      onActivity(runStatus.textContent);
+    } finally {
+      run.disabled = false;
+      run.textContent = 'RUN SIDE BY SIDE';
+    }
+  });
+  renderColumns();
+  return node;
+}
+
+function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec[], onActivity: (message: string) => void, onPlannerReview: (handoff: PlannerHandoff) => () => void, onRevisionApplied: (title: string) => void): void {
   const notebook = panel?.content.node;
   if (!notebook) return;
   const codeCells = Array.from(notebook.querySelectorAll('.jp-CodeCell')) as HTMLElement[];
@@ -603,7 +811,16 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
     // the notebook user receive the same generic companion, but are never
     // mislabeled with a specialist from a different generated sequence.
     const spec = metadataFor(index) || genericCellAgentSpec(`cell-companion-${index + 1}`, index);
-    if (!spec || cell.querySelector('.aif-cell-agent-bar')) return;
+    // A plan revision can change a cell's contract, so its companion is rebuilt.
+    const signature = JSON.stringify(spec);
+    const existingBar = cell.querySelector('.aif-cell-agent-bar');
+    if (existingBar && (!metadataFor(index) || cell.dataset.aifSpec === signature || !cell.dataset.aifSpec)) {
+      cell.dataset.aifSpec ||= signature;
+      return;
+    }
+    existingBar?.remove();
+    cell.classList.remove('aif-cell-agent-open');
+    cell.dataset.aifSpec = signature;
     const codeModel = codeWidgets[index]?.model;
     const priorCellIds = codeWidgets.slice(0, index).map((widget: any, priorIndex: number) => {
       const metadata = widget?.model?.metadata;
@@ -632,9 +849,6 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
     ask.type = 'button';
     const refine = html('button', 'aif-cell-agent-refine', 'REFINE CELL') as HTMLButtonElement;
     refine.type = 'button';
-    const branch = html('button', 'aif-cell-agent-branch', 'CREATE EXPERIMENT BRANCHES') as HTMLButtonElement;
-    branch.type = 'button';
-    branch.hidden = !onBranchRequest;
     const response = html('div', 'aif-cell-agent-response');
     response.hidden = true;
     const agentPanel = html('div', 'aif-cell-agent-panel');
@@ -651,7 +865,39 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
     revisionControls.append(applyRevision, discardRevision);
     revision.append(revisionSummary, revisionPreview, revisionControls);
     const clarify = buildClarificationBlock();
-    let pendingRevision: { code: string; summary: string } | null = null;
+    let pendingRevision: { code: string; summary: string; baseCode: string; request: string } | null = null;
+    let closePlannerReview: (() => void) | null = null;
+    const cellSource = (): string => codeModel?.sharedModel?.getSource?.() || '';
+    const leavePlannerReview = (): void => {
+      closePlannerReview?.();
+      closePlannerReview = null;
+      applyRevision.hidden = false;
+    };
+    const dropStaleRevision = (): void => {
+      leavePlannerReview();
+      pendingRevision = null;
+      revision.hidden = true;
+      response.hidden = false;
+      response.textContent = 'This cell changed after the revision was proposed, so the revision was not applied. Refine again to get a new one.';
+      state.textContent = 'READY';
+      onActivity(`${spec.agent_role} → Global supervisor: stale revision dropped for ${spec.title}`);
+    };
+    const commitRevision = (code: string): void => {
+      codeModel.sharedModel.setSource(code);
+      void panel?.context.save();
+      response.hidden = false;
+      response.textContent = 'Revision applied to this native Jupyter cell. Run it and any affected later cells to verify the result.';
+      revision.hidden = true;
+      state.textContent = 'APPLIED';
+      onActivity(`${spec.agent_role} → Global supervisor: approved revision applied to ${spec.title}`);
+      pendingRevision = null;
+    };
+    // An answer never edits code. This turns it into a normal reviewed revision,
+    // so a change to later results still goes through the planner.
+    let lastAnswer: { question: string; answer: string } | null = null;
+    const reviseFromAnswer = html('button', 'aif-cell-agent-revise-answer', 'REVISE CELL FROM THIS ANSWER') as HTMLButtonElement;
+    reviseFromAnswer.type = 'button';
+    reviseFromAnswer.hidden = true;
     const askQuestion = async (): Promise<void> => {
       const text = question.value.trim() || `Explain what ${spec.title.toLowerCase()} is doing.`;
       state.textContent = 'THINKING';
@@ -660,10 +906,14 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
       toggle.textContent = 'HIDE CELL AGENT';
       response.hidden = false;
       response.textContent = `${spec.agent_role} is thinking…`;
+      lastAnswer = null;
+      reviseFromAnswer.hidden = true;
       onActivity(`Global supervisor ↔ ${spec.agent_role}: ${text}`);
       try {
         const answer = await respondWithNotebookKernel(panel, spec, text);
         response.textContent = answer;
+        lastAnswer = { question: text, answer };
+        reviseFromAnswer.hidden = false;
         state.textContent = 'REPORTED';
         onActivity(`${spec.agent_role} → Global supervisor: report received from ${spec.title}`);
       } catch (error) {
@@ -693,6 +943,7 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
       response.hidden = false;
       response.textContent = `${spec.agent_role} is reviewing this cell…`;
       revision.hidden = true;
+      leavePlannerReview();
       clarify.hide();
       onActivity(answered
         ? `Global supervisor ↔ ${spec.agent_role}: user answered "${answered.answer}" for ${spec.title}`
@@ -707,13 +958,18 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
           onActivity(`${spec.agent_role} → Global supervisor: clarifying question asked in ${spec.title}`);
           return;
         }
-        pendingRevision = result;
-        revisionSummary.textContent = pendingRevision.summary;
+        // Fail closed: if reassessment errors, the catch below shows no APPLY.
+        const review = await assessRevisionWithNotebookKernel(panel, spec, currentCode, result, downstreamCellsAfter(panel, codeModel), isVersionedCell(codeModel));
+        pendingRevision = { code: result.code, summary: result.summary, baseCode: currentCode, request: text };
+        revisionSummary.textContent = review.requires_review ? `${result.summary} ${review.reason}` : result.summary;
         revisionPreview.textContent = pendingRevision.code;
+        applyRevision.textContent = review.requires_review ? 'REVIEW IN PLANNER' : 'APPLY REVISION';
         revision.hidden = false;
-        response.textContent = 'Revision proposed. Review the code below; the native cell is unchanged until you apply it.';
+        response.textContent = review.requires_review
+          ? 'This revision can change later cells. Review the dependencies in the planner, then continue on this branch or make a new one. The native cell is unchanged until you choose.'
+          : 'Revision proposed. Review the code below; the native cell is unchanged until you apply it.';
         state.textContent = 'REVIEW';
-        onActivity(`${spec.agent_role} → Global supervisor: revision ready for approval in ${spec.title}`);
+        onActivity(`${spec.agent_role} → Global supervisor: revision ready for ${review.requires_review ? 'planner reassessment' : 'approval'} in ${spec.title}`);
       } catch (error) {
         pendingRevision = null;
         response.textContent = `Cell revision unavailable. The current cell is unchanged${error instanceof Error ? `: ${error.message}` : '.'}`;
@@ -724,18 +980,79 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
         refine.disabled = false;
       }
     };
-    applyRevision.addEventListener('click', () => {
-      if (!pendingRevision || !codeModel?.sharedModel?.setSource) return;
-      codeModel.sharedModel.setSource(pendingRevision.code);
-      void panel?.context.save();
-      response.hidden = false;
-      response.textContent = 'Revision applied to this native Jupyter cell. Run it to verify the result.';
-      revision.hidden = true;
-      state.textContent = 'APPLIED';
-      onActivity(`${spec.agent_role} → Global supervisor: approved revision applied to ${spec.title}`);
-      pendingRevision = null;
+    applyRevision.addEventListener('click', async () => {
+      const candidate = pendingRevision;
+      if (!candidate || !codeModel?.sharedModel?.setSource) return;
+      if (cellSource() !== candidate.baseCode) {
+        dropStaleRevision();
+        return;
+      }
+      applyRevision.disabled = true;
+      try {
+        // Re-check at click time: later cells may have changed since the proposal.
+        const review = await assessRevisionWithNotebookKernel(panel, spec, candidate.baseCode, candidate, downstreamCellsAfter(panel, codeModel), isVersionedCell(codeModel));
+        if (pendingRevision !== candidate) return;
+        if (cellSource() !== candidate.baseCode) {
+          dropStaleRevision();
+          return;
+        }
+        if (!review.requires_review) {
+          commitRevision(candidate.code);
+          onRevisionApplied(spec.title);
+          return;
+        }
+        applyRevision.hidden = true;
+        state.textContent = 'IN PLANNER';
+        response.textContent = 'The planner is reviewing this revision. The native cell is unchanged until you choose a branch there.';
+        onActivity(`${spec.agent_role} → Global supervisor: downstream impact sent for reassessment from ${spec.title}`);
+        closePlannerReview = onPlannerReview({
+          title: spec.title,
+          cellId: spec.id,
+          request: candidate.request,
+          review,
+          finalize: choice => {
+            if (pendingRevision !== candidate) return false;
+            if (cellSource() !== candidate.baseCode) {
+              dropStaleRevision();
+              return false;
+            }
+            closePlannerReview = null;
+            applyRevision.hidden = false;
+            if (choice === 'revision') {
+              commitRevision(candidate.code);
+            } else if (choice === 'branch') {
+              // The version tree writes this cell and its downstream updates together.
+              pendingRevision = null;
+              revision.hidden = true;
+              response.textContent = 'Creating a new branch in the planner. Run the cells to verify its results.';
+              state.textContent = 'BRANCHED';
+              onActivity(`Global supervisor → ${spec.agent_role}: new branch requested from ${spec.title}`);
+            } else {
+              pendingRevision = null;
+              revision.hidden = true;
+              response.textContent = 'The planner kept the current cell. The revision was discarded.';
+              state.textContent = 'READY';
+              onActivity(`Global supervisor → ${spec.agent_role}: current cell kept for ${spec.title}`);
+            }
+            return true;
+          },
+          onCancelled: () => {
+            closePlannerReview = null;
+            applyRevision.hidden = false;
+            if (pendingRevision !== candidate) return;
+            state.textContent = 'REVIEW';
+            response.textContent = 'Planner review closed. The native cell is unchanged; reopen the review or discard the revision.';
+          }
+        });
+      } catch (error) {
+        response.hidden = false;
+        response.textContent = `Could not reassess this revision, so it was not applied${error instanceof Error ? `: ${error.message}` : '.'}`;
+      } finally {
+        applyRevision.disabled = false;
+      }
     });
     discardRevision.addEventListener('click', () => {
+      leavePlannerReview();
       pendingRevision = null;
       revision.hidden = true;
       response.hidden = false;
@@ -743,17 +1060,22 @@ function decorateNotebookCells(panel: NotebookPanel | null, specs: CellAgentSpec
       state.textContent = 'READY';
       onActivity(`${spec.agent_role} → Global supervisor: proposed revision discarded for ${spec.title}`);
     });
+    reviseFromAnswer.addEventListener('click', () => {
+      if (!lastAnswer) return;
+      question.value = `${lastAnswer.question}\n\nApply this guidance to the cell: ${lastAnswer.answer.slice(0, 1200)}`;
+      reviseFromAnswer.hidden = true;
+      void refineCell();
+    });
     ask.addEventListener('click', () => void askQuestion());
     refine.addEventListener('click', () => void refineCell());
-    branch.addEventListener('click', () => onBranchRequest?.(spec));
     question.addEventListener('keydown', event => {
       if (event.key === 'Enter') {
         event.preventDefault();
         void askQuestion();
       }
     });
-    controls.append(question, ask, refine, branch);
-    agentPanel.append(header, contract, controls, response, clarify.node, revision);
+    controls.append(question, ask, refine);
+    agentPanel.append(header, contract, controls, response, reviseFromAnswer, clarify.node, revision);
     bar.append(toggle, agentPanel);
     // Anchor the companion to the cell root. Anchoring it to the input
     // wrapper makes the control inherit editor-specific geometry and can
@@ -811,11 +1133,9 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
   status.append(html('span', 'aif-status-dot'), html('span', 'aif-status-text', 'Idle'));
   topbar.append(
     html('strong', 'aif-brand', 'Jupyter'),
-    html('span', 'aif-notebook-name', 'customer_retention.ipynb'),
-    html('span', 'aif-kernel', 'Python 3 (ipykernel)'),
+    html('span', 'aif-notebook-name', panel?.context.path.split('/').pop() || EXPERIMENT_NOTEBOOK),
     html('span', 'aif-supervisor', 'Global supervisor'),
-    status,
-    html('span', 'aif-view-chip', 'Minimal view')
+    status
   );
 
   const content = html('div', 'aif-prompt-content');
@@ -881,6 +1201,20 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
   notebook.classList.add('aif-notebook-host', 'aif-awaiting-prompt');
   notebook.style.position = 'relative';
   notebook.prepend(shell);
+  // Planner surfaces sit on the panel, outside Jupyter's windowed cell scroller,
+  // so they keep their own scrolling and do not move with the notebook.
+  const plannerHost = panel?.node || notebook;
+  // Planner pages start below the toolbar and the navigation bar.
+  const toolbarHeight = (): number => {
+    if (!panel) return 0;
+    const bottom = panel.contentHeader.isVisible ? panel.contentHeader.node.getBoundingClientRect().bottom : panel.toolbar.node.getBoundingClientRect().bottom;
+    return Math.max(0, bottom - panel.node.getBoundingClientRect().top);
+  };
+  const impactWorkspace = createImpactWorkspace(plannerHost, {
+    suggest: request => callPlannerReview(panel, 'suggest_downstream_cell_in_notebook', request, 'downstream suggestion', MODEL_TIMEOUT_MS),
+    comparison: (branches, names, onResults) => buildBranchComparison(panel, branches as ComparableBranch[], names, setActivity, undefined, onResults as (rows: ComparisonRow[]) => void),
+    top: toolbarHeight
+  });
 
   // These are populated only by a successful live supervisory response. An
   // unavailable model must never turn into an invented workflow or branch.
@@ -893,11 +1227,78 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
   let activeAgentSpecs: CellAgentSpec[] = [];
   let stage = 'prompt';
   let pendingRequest = '';
-  let requestBranchesFromCell = (_spec: CellAgentSpec): void => undefined;
+  let cancelActiveReview: (() => void) | null = null;
+  let activePlan: VersionPlan = { request: '', title: '', steps: [] };
+  let creatingFullPlan = false;
 
   const setActivity = (message: string): void => {
     activity.hidden = false;
     activity.textContent = message;
+  };
+
+  const toVersionResults = (rows: ImpactResultRow[]): VersionResult[] => rows.map(row => ({
+    name: row.name,
+    state: row.state,
+    current: row.left?.summary,
+    revision: row.right?.summary
+  }));
+
+  // One review at a time: opening another returns the earlier cell to REVIEW.
+  const openPlannerReview = (handoff: PlannerHandoff): (() => void) => {
+    cancelActiveReview?.();
+    let closePage = (): void => undefined;
+    const close = (): void => {
+      if (cancelActiveReview !== cancel) return;
+      cancelActiveReview = null;
+      closePage();
+      syncNav();
+    };
+    const cancel = (): void => {
+      close();
+      handoff.onCancelled();
+    };
+    cancelActiveReview = cancel;
+    const { review } = handoff;
+    const label = `Revised ${handoff.title}`;
+    const changedDuringReview = `${handoff.title} changed during review, so nothing was applied.`;
+    closePage = impactWorkspace.open({ title: handoff.title, request: handoff.request, review }, {
+      onBack: cancel,
+      onContinue: rows => {
+        const base = versions.snapshot();
+        const applied = handoff.finalize('revision');
+        close();
+        setActivity(applied ? 'Global supervisor: revision applied on the current branch. Use the Run button in the navigation bar to update affected cells.' : `Global supervisor: ${changedDuringReview}`);
+        if (applied) void versions.continueBranch(base, versions.snapshot(), label, toVersionResults(rows));
+      },
+      onKeep: rows => {
+        // Capture before finalizing, while the cell still holds the base code.
+        const base = versions.snapshot();
+        const candidate = versions.withCellCodes(base, { [handoff.cellId]: review.candidate_code });
+        const applied = handoff.finalize('keep');
+        close();
+        setActivity(applied ? `Global supervisor: kept ${handoff.title}; the revision is saved as an alternative.` : `Global supervisor: ${changedDuringReview}`);
+        if (applied) void versions.recordReview(base, candidate, 'keep', label, toVersionResults(rows));
+      },
+      onBranch: async (updates, rows) => {
+        const base = versions.snapshot();
+        const latest = new Map(base.cells.map(cell => [cell.key, cell.code]));
+        const stale = review.graph.nodes.some(node => node.id in updates && latest.get(node.id) !== node.code);
+        if (stale) return 'A later cell changed during this review. Suggest downstream cells again.';
+        const candidate = versions.withCellCodes(base, { ...updates, [handoff.cellId]: review.candidate_code });
+        if (!handoff.finalize('branch')) {
+          close();
+          setActivity(`Global supervisor: ${changedDuringReview}`);
+          return null;
+        }
+        close();
+        const count = Object.keys(updates).length;
+        const created = await versions.createBranch(base, candidate, `${label}${count ? ` + ${count} downstream update${count === 1 ? '' : 's'}` : ''}`, toVersionResults(rows));
+        setActivity(created ? 'Global supervisor: new branch created. Use the Run button in the navigation bar to verify it.' : 'The new branch was not created, and the notebook cells were left unchanged.');
+        return null;
+      }
+    });
+    syncNav();
+    return close;
   };
 
   const renderAcknowledgements = (entries: Array<{ label: string; status: string }>): void => {
@@ -915,7 +1316,7 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
     window.setTimeout(() => {
       notebook.classList.remove('aif-awaiting-prompt');
       notebook.classList.add('aif-native-notebook');
-      decorateNotebookCells(panel, activeAgentSpecs, setActivity, requestBranchesFromCell);
+      decorateNotebookCells(panel, activeAgentSpecs, setActivity, openPlannerReview, title => void versions.commit(`Revised ${title}`, 'cell'));
     }, 900);
   };
 
@@ -948,13 +1349,14 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
     send.textContent = canSubmit ? 'SEND' : 'RECEIVED';
     send.disabled = !canSubmit;
     input.disabled = !canSubmit;
-    planCard.hidden = !['plan', 'workflow'].includes(nextStage);
+    planCard.hidden = nextStage !== 'workflow';
     if (nextStage === 'workflow') {
       const nextCell = proposedWorkflow[activeCellIndex];
       confirmPlan.textContent = nextCell ? 'CREATE NEXT CELL' : 'SEQUENCE COMPLETE';
       confirmPlan.disabled = !nextCell;
     }
     if (nextStage === 'branches') window.setTimeout(() => markNativeBranchCells(panel), 100);
+    syncNav();
   };
 
   const renderBranches = (): void => {
@@ -979,8 +1381,6 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
         html('span', 'aif-branch-kernel', `● KERNEL · BRANCH ${branchLabel}`),
         html('span', 'aif-branch-state', 'READY')
       );
-      const actions = html('div', 'aif-branch-actions');
-      actions.append(html('button', 'aif-branch-action', 'VIEW'), html('button', 'aif-branch-action', 'FORK'));
       card.style.animationDelay = `${index * 90}ms`;
       const cellStack = html('div', 'aif-branch-tree-row');
       const branchCells = branch.cells?.length ? branch.cells : [{ title: branch.label, purpose: branch.hypothesis, code: branch.code }];
@@ -1020,57 +1420,15 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
         cell.append(kernel, nodeBody);
         cellStack.append(cell);
       });
-      card.append(cardHeader, html('strong', 'aif-branch-title', branch.label), html('p', 'aif-branch-hypothesis', branch.hypothesis), cellStack, actions);
+      card.append(cardHeader, html('strong', 'aif-branch-title', branch.label), html('p', 'aif-branch-hypothesis', branch.hypothesis), cellStack);
       laneGrid.append(card);
     });
-    const runRow = html('div', 'aif-branch-run-row');
-    const runButton = html('button', 'aif-branch-run', 'RUN BRANCHES IN PARALLEL') as HTMLButtonElement;
-    const runStatus = html('span', 'aif-branch-run-status', 'Each lane runs in an isolated Jupyter kernel after shared preparation is available.');
-    runButton.addEventListener('click', async () => {
-      runButton.disabled = true;
-      runButton.textContent = 'RUNNING ISOLATED KERNELS…';
-      runStatus.textContent = 'The branch kernels are executing independently…';
-      setActivity('Global supervisor → branch kernels: parallel execution requested.');
-      try {
-        const result = await executeBranchesInParallel(panel, proposedBranches);
-        runStatus.textContent = result;
-        setActivity(`Global supervisor → branch kernels: ${result}`);
-      } catch (error) {
-        runStatus.textContent = `Branch execution unavailable; no execution was performed${error instanceof Error ? `: ${error.message}` : '.'}`;
-        setActivity(runStatus.textContent);
-      } finally {
-        runButton.disabled = false;
-        runButton.textContent = 'RUN BRANCHES IN PARALLEL';
-      }
-    });
-    runRow.append(runButton, runStatus);
     grid.append(laneGrid);
-    branches.append(grid, runRow, html('div', 'aif-result-row', 'Result comparison  ·  shared input  →  independent outcomes'));
-  };
-
-  requestBranchesFromCell = async (spec: CellAgentSpec): Promise<void> => {
-    setStage('thinking');
-    setActivity(`Global supervisor ↔ ${spec.agent_role}: preparing parallel alternatives from ${spec.title}.`);
-    const request = `From the sequential notebook cell “${spec.title}”, identify coherent parallel experiment alternatives that preserve the cell inputs and outputs. Return a decision-tree branch proposal.`;
-    try {
-      const proposal = await proposeWithNotebookKernel(panel, request);
-      if (!proposal.branches?.length) {
-        setStage('workflow');
-        setActivity('Branch proposal unavailable. No experiment branches were created.');
-        return;
-      }
-      proposedBranches = proposal.branches;
-    } catch (error) {
-      setStage('workflow');
-      setActivity(`Branch proposal unavailable. No experiment branches were created${error instanceof Error ? `: ${error.message}` : '.'}`);
-      return;
-    }
-    const branchSpecs = writeBranchCells(panel, proposedBranches);
-    renderBranches();
-    setStage('branches');
-    setActivity(`Cell companion → global supervisor: ${branchSpecs.length} parallel alternatives are ready for review.`);
-    revealNativeNotebook([...activeAgentSpecs, ...branchSpecs]);
-    window.setTimeout(() => markNativeBranchCells(panel), 950);
+    branches.append(
+      grid,
+      html('div', 'aif-result-row', 'Result comparison  ·  shared input  →  independent outcomes'),
+      buildBranchComparison(panel, comparableBranches(proposedBranches), [], setActivity)
+    );
   };
 
   const renderWorkflow = (): void => {
@@ -1146,44 +1504,335 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
       );
     }
     revealNativeNotebook(activeAgentSpecs);
+    if (!creatingFullPlan) void versions.commit(`Created cell: ${spec.title}`, 'cells');
   };
 
-  const materializeApprovedPlan = async (): Promise<void> => {
-    const request = pendingRequest;
-    if (!request) return;
-    confirmPlan.disabled = true;
-    setStage('thinking');
-    setActivity('Global supervisor → notebook: approval received; preparing only the next cell.');
-    const minimumThinkingTime = new Promise(resolve => window.setTimeout(resolve, 700));
-    try {
-      const providerProposal = Promise.race<Proposal>([
-        proposeWithNotebookKernel(panel, request),
-        new Promise<Proposal>((_resolve, reject) => {
-          window.setTimeout(() => reject(new Error('Provider proposal timed out')), 30000);
-        })
-      ]);
-      const [proposal] = await Promise.all([providerProposal, minimumThinkingTime]);
-      proposedWorkflow = proposal.workflow;
-      proposedDecisionPoint = proposal.decisionPoint;
-      proposedBranches = proposal.branches;
-      comparisonRequested = isExplicitComparisonRequest(request);
-      showDecisionPoint = false;
-      renderAcknowledgements([
-        { label: 'Global supervisor', status: 'RECEIVED' },
-        { label: 'Notebook controller', status: 'ROUTED' },
-        ...proposal.workflow.map(cell => ({ label: cell.agent_role || 'Notebook specialist', status: 'QUEUED' }))
-      ]);
-    } catch (error) {
-      await minimumThinkingTime;
-      confirmPlan.disabled = false;
-      setStage('conversation');
-      setActivity(`Supervisor unavailable. No cells were created${error instanceof Error ? `: ${error.message}` : '.'}`);
+  const refreshPlanCard = (): void => {
+    const next = proposedWorkflow[activeCellIndex];
+    planTitle.textContent = next ? `Next cell: ${next.title}` : 'Sequential workflow ready for review';
+    planSteps.replaceChildren(
+      html('li', '', next ? `Review and approve “${next.title}” as the next cell.` : 'All planned cells are in this version.'),
+      html('li', '', 'Rerun cells after switching versions to rebuild variables and outputs.')
+    );
+  };
+
+  // Rebuilds planner state from a saved version; the notebook is already updated.
+  const restoreVersionState = (version: SavedVersion): void => {
+    planWorkspace.hide();
+    pendingRequest = version.plan.request;
+    activePlan = { ...version.plan, steps: version.plan.steps.map(step => ({ ...step })) };
+    const cellsByKey = new Map(version.cells.map(cell => [cell.key, cell]));
+    proposedWorkflow = activePlan.steps.map(step => ({ ...step, code: cellsByKey.get(step.id)?.code ?? step.code }));
+    proposedDecisionPoint = version.plan.decision_point || { title: '', description: '', action: '' };
+    proposedBranches = [];
+    comparisonRequested = isExplicitComparisonRequest(pendingRequest);
+    let built = 0;
+    while (built < proposedWorkflow.length && cellsByKey.has(proposedWorkflow[built].id)) built += 1;
+    activeCellIndex = built;
+    showDecisionPoint = comparisonRequested && proposedWorkflow.length > 0 && built >= proposedWorkflow.length;
+    activeAgentSpecs = version.cells.map(cell => cellAgentSpec({
+      title: cell.title,
+      purpose: String(cell.aif.purpose || 'Ask about this cell in its current notebook context.'),
+      agent_role: cell.aif.agent_role ? String(cell.aif.agent_role) : undefined,
+      inputs: Array.isArray(cell.aif.inputs) ? cell.aif.inputs.map(String) : [],
+      outputs: Array.isArray(cell.aif.outputs) ? cell.aif.outputs.map(String) : []
+    }, cell.key));
+    if (proposedWorkflow.length && built === 0) {
+      setStage('plan');
+      planWorkspace.open(pendingRequest, {
+        title: version.plan.title || 'Saved plan',
+        summary: `Opened saved plan ${version.id}. Changes here continue from this version.`,
+        steps: activePlan.steps,
+        decisions: activePlan.decisions,
+        decision_point: proposedDecisionPoint,
+        provider: 'saved',
+        model: '',
+        live: false,
+        context: [],
+        source_label: `SAVED · ${version.id}`
+      }, toolbarHeight());
       return;
     }
+    renderWorkflow();
+    refreshPlanCard();
+    setStage('workflow');
+    revealNativeNotebook(activeAgentSpecs);
+  };
+
+  const materializeApprovedPlan = async (steps: PlanStep[], mode: PlanMode, decisionPoint: DecisionPoint): Promise<void> => {
+    // Starting a plan replaces generated cells, so save them to history first.
+    await versions.commit('Saved before approving plan', 'edit');
+    proposedWorkflow = steps;
+    activePlan = { ...activePlan, steps, decision_point: decisionPoint };
+    proposedDecisionPoint = decisionPoint;
+    // Branch code is generated only if the user reaches the decision point.
+    proposedBranches = [];
+    comparisonRequested = isExplicitComparisonRequest(pendingRequest);
+    showDecisionPoint = false;
     activeCellIndex = 0;
     activeAgentSpecs = [];
-    await materializeNextCell();
+    renderAcknowledgements([
+      { label: 'Global supervisor', status: 'RECEIVED' },
+      { label: 'Notebook controller', status: 'ROUTED' },
+      ...steps.map(step => ({ label: step.agent_role || 'Notebook specialist', status: 'QUEUED' }))
+    ]);
+    setActivity(`Global supervisor → notebook: plan approved in ${mode === 'full' ? 'full plan' : 'next step'} mode.`);
+    creatingFullPlan = mode === 'full';
+    try {
+      await materializeNextCell();
+      while (mode === 'full' && activeCellIndex > 0 && activeCellIndex < proposedWorkflow.length) {
+        const before = activeCellIndex;
+        await materializeNextCell();
+        // A failed cell keeps its place and leaves CREATE NEXT CELL as the retry.
+        if (activeCellIndex === before) break;
+      }
+    } finally {
+      creatingFullPlan = false;
+    }
+    if (mode === 'full' && activeCellIndex > 0) {
+      await versions.commit(`Created ${activeCellIndex} planned cell${activeCellIndex === 1 ? '' : 's'}`, 'cells');
+    }
   };
+
+  let navTimer: number | undefined;
+  const queueNavSync = (): void => {
+    window.clearTimeout(navTimer);
+    navTimer = window.setTimeout(() => syncNav(), 120);
+  };
+
+  const versions = createVersionManager({
+    panel: panel as NotebookPanel,
+    host: plannerHost,
+    call: request => callPlannerReview(panel, 'version_operation_in_notebook', request, 'version history', MODEL_TIMEOUT_MS, 'version_tree'),
+    getPlan: () => ({ ...activePlan, steps: activePlan.steps.map(step => ({ ...step })) }),
+    top: toolbarHeight,
+    onActivity: setActivity,
+    beforeCheckout: () => cancelActiveReview?.(),
+    onCheckedOut: version => restoreVersionState(version),
+    onHistoryChange: queueNavSync,
+    buildComparison: comparisonBranches => buildBranchComparison(panel, comparisonBranches, [], setActivity)
+  });
+
+  // Writes new code first, so a model failure leaves the notebook untouched.
+  const applyApprovedRevision = async (revision: ApprovedRevision, newBranch: boolean): Promise<string | null> => {
+    try {
+      const before = versions.snapshot();
+      const effects = await callPlannerReview(panel, 'plan_effects_in_notebook', {
+        before: activePlan.steps,
+        after: revision.steps,
+        cell_keys: before.cells.map(cell => cell.key)
+      }, 'plan effects', 15000, 'plan_session') as PlanEffects;
+      if (JSON.stringify(effects) !== JSON.stringify(revision.effects)) return 'The notebook cells changed after this proposal. Ask for the change again.';
+      const steps = revision.steps.map(step => ({ ...step }));
+      const written = new Map<string, string>();
+      for (const id of effects.generate) {
+        const index = steps.findIndex(step => step.id === id);
+        const generated = await generateCellWithNotebookKernel(
+          panel,
+          `${activePlan.request}\nRequested plan change: ${revision.instruction}`,
+          { ...steps[index], code: '' },
+          steps.slice(0, index).map(step => step.id)
+        );
+        written.set(id, generated.code);
+        steps[index] = { ...steps[index], code: generated.code };
+      }
+      const base = versions.snapshot();
+      if (JSON.stringify(base.cells.map(cell => cell.key)) !== JSON.stringify(before.cells.map(cell => cell.key))) {
+        return 'The notebook cells changed while the new code was being written. Ask for the change again.';
+      }
+      const existing = new Map(base.cells.map(cell => [cell.key, cell]));
+      const planned = new Set(activePlan.steps.map(step => step.id));
+      const cells: VersionCell[] = [];
+      steps.forEach((step, index) => {
+        const current = existing.get(step.id);
+        const code = written.get(step.id) ?? current?.code;
+        if (code === undefined) return;
+        steps[index] = { ...step, code };
+        cells.push({ key: step.id, title: step.title, code, aif: { ...cellAgentSpec(step, step.id) }, output: written.has(step.id) ? '' : current?.output || '' });
+      });
+      // Extra generated cells outside this plan are not the revision's to remove.
+      cells.push(...base.cells.filter(cell => !planned.has(cell.key) && !cells.some(item => item.key === cell.key)));
+      const candidate = { plan: { ...activePlan, steps, decisions: activePlan.decisions }, cells };
+      const label = `Plan revision: ${revision.summary}`.slice(0, 90);
+      const applied = newBranch
+        ? await versions.createBranch(base, candidate, label, [])
+        : await versions.applyOnBranch(base, candidate, label);
+      if (!applied) return 'The new version could not be saved.';
+      const note = `Plan updated${newBranch ? ' on a new branch' : ''}. ${written.size ? 'Use the Run button above to rebuild the results.' : 'No cell code changed.'}`;
+      setActivity(`Global supervisor: ${note}`);
+      if (activeCellIndex > 0) planWorkspace.showOverview(activePlan.request, activePlan.title, activePlan.steps, overviewView(), toolbarHeight(), note);
+      syncNav();
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : 'The revision could not be applied.';
+    }
+  };
+
+  const planWorkspace = createPlanWorkspace(
+    plannerHost,
+    (entryPoint, request, purpose, timeoutMs) => callPlannerReview(panel, entryPoint, request, purpose, timeoutMs, 'plan_session'),
+    {
+      onApprove: (steps, mode, decisionPoint) => void materializeApprovedPlan(steps, mode, decisionPoint),
+      onCancel: () => {
+        setStage(activeCellIndex > 0 ? 'workflow' : 'conversation');
+        setActivity(activeCellIndex > 0 ? 'Global supervisor: back in the notebook. Open Plan any time.' : 'Global supervisor: plan saved. No cells were created. Open Plan to continue.');
+      },
+      onActivity: setActivity,
+      onApplyApproved: applyApprovedRevision,
+      onPlanChange: (steps, label, decisions) => {
+        activePlan = { ...activePlan, steps: steps.map(step => ({ ...step })), decisions: decisions.map(item => ({ ...item })) };
+        void versions.commit(label, 'plan');
+      }
+    }
+  );
+
+  const nbPanel = panel as NotebookPanel;
+  const runs = new Map<string, CellRun>();
+  let runOrder = 0;
+  let runningCells = false;
+
+  const generatedCells = (): TrackedCell[] => {
+    const found: TrackedCell[] = [];
+    (nbPanel.content.model?.sharedModel.cells || []).forEach((cell: any) => {
+      const aif = cell.getMetadata?.('aif');
+      if (cell.cell_type === 'code' && aif?.id && !aif.branch) found.push({ id: cell.getId(), stepId: String(aif.id), source: String(cell.getSource()) });
+    });
+    return found;
+  };
+  const stepStatuses = () => computeStepStatuses(activePlan.steps, generatedCells(), runs);
+  const staleCellIds = (): Set<string> => {
+    const statuses = stepStatuses();
+    return new Set(generatedCells().filter(cell => statuses[cell.stepId] === 'stale').map(cell => cell.id));
+  };
+
+  const goToCell = (stepId: string): void => {
+    planWorkspace.hide();
+    if (stage === 'plan') setStage('workflow');
+    const index = nbPanel.content.widgets.findIndex(widget => {
+      const aif = widget.model.getMetadata('aif') as Record<string, unknown> | undefined;
+      return widget.model.type === 'code' && aif?.id === stepId && !aif.branch;
+    });
+    if (index >= 0) {
+      nbPanel.content.activeCellIndex = index;
+      void nbPanel.content.scrollToCell(nbPanel.content.widgets[index]);
+    }
+    syncNav();
+  };
+
+  const overviewView = (): PlanOverview => ({
+    statuses: stepStatuses(),
+    nextTitle: stage === 'thinking' ? null : proposedWorkflow[activeCellIndex]?.title || null,
+    cellKeys: versions.snapshot().cells.map(cell => cell.key),
+    onGoToCell: goToCell,
+    onCreateNext: () => {
+      planWorkspace.hide();
+      void materializeNextCell();
+    }
+  });
+
+  const planTab = html('button', 'aif-nav-tab', 'Plan') as HTMLButtonElement;
+  const notebookTab = html('button', 'aif-nav-tab', 'Notebook') as HTMLButtonElement;
+  const versionsTab = versions.button();
+  versionsTab.classList.add('aif-nav-tab');
+  const location = html('span', 'aif-nav-location');
+  const runCells = html('button', 'aif-nav-run') as HTMLButtonElement;
+  [planTab, notebookTab, runCells].forEach(item => { item.type = 'button'; });
+  const nav = html('nav', 'aif-nav');
+  nav.setAttribute('aria-label', 'Planner navigation');
+  nav.append(planTab, notebookTab, versionsTab, location, html('span', 'aif-plan-spacer'), runCells);
+
+  function syncNav(): void {
+    const planOpen = planWorkspace.isOpen() || impactWorkspace.isOpen();
+    planTab.classList.toggle('aif-nav-tab-on', planOpen);
+    notebookTab.classList.toggle('aif-nav-tab-on', !planOpen);
+    planTab.disabled = !activePlan.steps.length;
+    planTab.title = activePlan.steps.length ? 'Open the plan' : 'Ask a question to create a plan';
+    location.textContent = versions.location() || '';
+    const stale = staleCellIds().size;
+    runCells.hidden = !stale && !runningCells;
+    runCells.disabled = runningCells;
+    runCells.textContent = runningCells ? 'Running…' : `Run ${stale} cell${stale === 1 ? '' : 's'} that need it`;
+    planWorkspace.refreshOverview(overviewView());
+  }
+
+  planTab.addEventListener('click', () => {
+    versions.close();
+    if (impactWorkspace.isOpen()) return;
+    if (activeCellIndex > 0) {
+      planWorkspace.showOverview(activePlan.request, activePlan.title, activePlan.steps, overviewView(), toolbarHeight());
+    } else if (planWorkspace.reopen(toolbarHeight())) {
+      setStage('plan');
+    } else if (activePlan.steps.length) {
+      planWorkspace.open(activePlan.request, {
+        title: activePlan.title || 'Saved plan',
+        summary: 'Opened your saved plan.',
+        steps: activePlan.steps,
+        decisions: activePlan.decisions,
+        decision_point: activePlan.decision_point || proposedDecisionPoint,
+        provider: 'saved',
+        model: '',
+        live: false,
+        context: [],
+        source_label: 'SAVED PLAN'
+      }, toolbarHeight());
+      setStage('plan');
+    }
+    syncNav();
+  });
+  notebookTab.addEventListener('click', () => {
+    versions.close();
+    if (impactWorkspace.isOpen()) {
+      impactWorkspace.back();
+    } else if (planWorkspace.isOpen()) {
+      planWorkspace.hide();
+      if (stage === 'plan') setStage(activeCellIndex > 0 ? 'workflow' : 'conversation');
+    }
+    syncNav();
+  });
+  runCells.addEventListener('click', async () => {
+    const ids = staleCellIds();
+    const targets = nbPanel.content.widgets.filter(widget => ids.has(widget.model.id));
+    if (!targets.length || runningCells) return;
+    runningCells = true;
+    syncNav();
+    try {
+      const finished = await NotebookActions.runCells(nbPanel.content, targets, nbPanel.sessionContext);
+      setActivity(finished ? `Ran ${targets.length} cell${targets.length === 1 ? '' : 's'}.` : 'A cell failed, so the remaining cells were not run. Check its error in the notebook.');
+    } catch (error) {
+      setActivity(`Cells could not be run: ${error instanceof Error ? error.message : 'unknown error'}`);
+    } finally {
+      runningCells = false;
+      syncNav();
+    }
+  });
+
+  const onCellExecuted = (_sender: unknown, args: { notebook: unknown; cell: any; success: boolean }): void => {
+    if (args.notebook !== nbPanel.content) return;
+    runOrder += 1;
+    runs.set(args.cell.model.id, { source: String(args.cell.model.sharedModel.getSource()), order: runOrder, ok: args.success });
+    queueNavSync();
+  };
+  const onKernelStatus = (_sender: unknown, state: string): void => {
+    if (state !== 'restarting' && state !== 'autorestarting') return;
+    runs.clear();
+    queueNavSync();
+  };
+  const onKernelChanged = (): void => {
+    runs.clear();
+    queueNavSync();
+  };
+  NotebookActions.executed.connect(onCellExecuted);
+  nbPanel.sessionContext.statusChanged.connect(onKernelStatus);
+  nbPanel.sessionContext.kernelChanged.connect(onKernelChanged);
+  nbPanel.content.model?.contentChanged.connect(queueNavSync);
+  nbPanel.disposed.connect(() => {
+    window.clearTimeout(navTimer);
+    NotebookActions.executed.disconnect(onCellExecuted);
+  });
+  nbPanel.contentHeader.widgets.filter(widget => widget.hasClass('aif-nav-host')).forEach(widget => widget.dispose());
+  const navWidget = new Widget({ node: nav });
+  navWidget.addClass('aif-nav-host');
+  nbPanel.contentHeader.addWidget(navWidget);
 
   const submit = async (): Promise<void> => {
     const request = input.value.trim();
@@ -1209,13 +1858,14 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
         setStage('conversation');
         return;
       }
-      planTitle.textContent = turn.plan?.title || 'Review the next notebook-native step';
-      planSteps.replaceChildren();
-      const steps = turn.plan?.steps?.length
-        ? turn.plan.steps
-        : [turn.message, 'Approve this next cell before any notebook code is created.'];
-      steps.forEach(step => planSteps.append(html('li', '', step)));
+      setActivity('Global supervisor: drafting a plan for review. A local model can take a minute or more.');
+      const draft = await callPlannerReview(panel, 'draft_plan_in_notebook', { request }, 'plan draft', MODEL_TIMEOUT_MS, 'plan_session') as PlanDraft;
+      await versions.commit('Saved edits before new plan', 'edit');
+      activePlan = { request, title: draft.title, steps: draft.steps.map(step => ({ ...step })), decision_point: draft.decision_point, decisions: (draft.decisions || []).map(item => ({ ...item })) };
       setStage('plan');
+      setActivity(`Global supervisor: ${draft.steps.length}-step plan ready for review.`);
+      planWorkspace.open(request, draft, toolbarHeight());
+      void versions.commit(`Plan: ${draft.title}`, 'plan');
     } catch (error) {
       await minimumThinkingTime;
       setActivity(`Supervisor unavailable. No notebook changes were made${error instanceof Error ? `: ${error.message}` : '.'}`);
@@ -1223,7 +1873,20 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
     }
   };
 
-  const compareExperiments = (): void => {
+  const compareExperiments = async (): Promise<void> => {
+    if (!proposedBranches.length) {
+      const stageBefore = stage;
+      setStage('thinking');
+      setActivity('Global supervisor: preparing experiment branches. A local model can take a minute or more.');
+      try {
+        proposedBranches = (await proposeWithNotebookKernel(panel, pendingRequest)).branches;
+        if (!proposedBranches.length) throw new Error('The planner returned no branches');
+      } catch (error) {
+        setStage(stageBefore);
+        setActivity(`Branch proposal unavailable. No experiment branches were created${error instanceof Error ? `: ${error.message}` : '.'}`);
+        return;
+      }
+    }
     const branchSpecs = writeBranchCells(panel, proposedBranches);
     notebook.classList.add('aif-branch-tree-active');
     renderBranches();
@@ -1234,8 +1897,8 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
   };
 
   send.addEventListener('click', () => void submit());
-  confirmPlan.addEventListener('click', () => void (activeCellIndex === 0 ? materializeApprovedPlan() : materializeNextCell()));
-  compare.addEventListener('click', compareExperiments);
+  confirmPlan.addEventListener('click', () => void materializeNextCell());
+  compare.addEventListener('click', () => void compareExperiments());
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -1243,6 +1906,9 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
     }
   });
   setStage(stage);
+  void versions.load().then(version => {
+    if (version) restoreVersionState(version);
+  });
   return shell;
 }
 

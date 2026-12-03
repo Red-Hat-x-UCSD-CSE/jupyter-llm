@@ -1,0 +1,553 @@
+// High-level plan review: chat, dependency graph, and step inspector. It edits
+// only an in-memory draft. No notebook cell exists until the user approves.
+// After approval the same page is a read-only overview with each step's status.
+const STATUS_LABELS = {
+    missing: 'NOT CREATED',
+    stale: 'NEEDS RUN',
+    current: 'UP TO DATE'
+};
+const PLAN_TIMEOUT_MS = 180000;
+function el(tag, className = '', text = '') {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text;
+    return node;
+}
+function button(className, text, onClick) {
+    const node = el('button', className, text);
+    node.type = 'button';
+    node.addEventListener('click', onClick);
+    return node;
+}
+function splitList(value) {
+    return Array.from(new Set(value.split(',').map(item => item.trim()).filter(Boolean)));
+}
+const decisionLine = (decision) => `User decision (${decision.question}):`;
+// Answers live in the step purpose, which is what the cell agent writes code from.
+function withDecisionAnswers(steps, decisions) {
+    return steps.map(step => {
+        const own = decisions.filter(decision => decision.step_id === step.id);
+        if (!own.length)
+            return step;
+        const kept = step.purpose.split('\n').filter(line => !own.some(decision => line.startsWith(decisionLine(decision))));
+        own.filter(decision => decision.answer).forEach(decision => kept.push(`${decisionLine(decision)} ${decision.answer}`));
+        const purpose = kept.join('\n');
+        return purpose === step.purpose ? step : { ...step, purpose, code: '' };
+    });
+}
+function graphLevels(steps) {
+    const levels = new Map();
+    steps.forEach(step => {
+        const known = step.depends_on.filter(id => levels.has(id)).map(id => levels.get(id));
+        levels.set(step.id, known.length ? Math.max(...known) + 1 : 0);
+    });
+    const rows = [];
+    steps.forEach(step => {
+        const level = levels.get(step.id);
+        (rows[level] || (rows[level] = [])).push(step);
+    });
+    return rows.filter(Boolean);
+}
+export function createPlanWorkspace(host, call, callbacks) {
+    const node = el('section', 'aif-plan-workspace');
+    node.setAttribute('aria-label', 'High-level plan review');
+    node.hidden = true;
+    const title = el('strong', 'aif-plan-title');
+    const source = el('span', 'aif-plan-source');
+    const modeNext = button('aif-plan-mode', 'Next step', () => setMode('next'));
+    const modeFull = button('aif-plan-mode', 'Full plan', () => setMode('full'));
+    const modes = el('div', 'aif-plan-modes');
+    modes.append(modeNext, modeFull);
+    const cancel = button('aif-plan-secondary', 'CLOSE', () => {
+        hide();
+        callbacks.onCancel();
+    });
+    const approve = button('aif-plan-approve', 'APPROVE', () => {
+        if (overview)
+            overview.onCreateNext();
+        else
+            void approvePlan();
+    });
+    const modeLabel = el('span', 'aif-plan-kicker', 'PLAN MODE');
+    const header = el('header', 'aif-plan-header');
+    const heading = el('div', 'aif-plan-heading');
+    heading.append(el('span', 'aif-plan-kicker', 'HIGH-LEVEL PLANNER'), title);
+    header.append(heading, source, el('span', 'aif-plan-spacer'), modeLabel, modes, cancel, approve);
+    const chat = el('div', 'aif-plan-chat');
+    const composer = el('form', 'aif-plan-composer');
+    const message = el('textarea', 'aif-plan-input');
+    message.placeholder = 'Ask for a change to this plan…';
+    message.setAttribute('aria-label', 'Ask for a change to this plan');
+    message.rows = 2;
+    const send = el('button', 'aif-plan-send', 'SEND');
+    send.type = 'submit';
+    composer.append(message, send);
+    const chatPane = el('section', 'aif-plan-pane aif-plan-chat-pane');
+    const decisionBox = el('div', 'aif-plan-decisions');
+    chatPane.append(el('div', 'aif-plan-pane-head', 'SUPERVISOR CHAT'), chat, decisionBox, composer);
+    const graph = el('div', 'aif-plan-graph');
+    const addStep = button('aif-plan-secondary', '+ ADD STEP', () => addNewStep());
+    const graphHead = el('div', 'aif-plan-pane-head');
+    graphHead.append(el('span', '', 'PLAN GRAPH'), addStep);
+    const graphPane = el('section', 'aif-plan-pane aif-plan-graph-pane');
+    graphPane.append(graphHead, graph);
+    const inspector = el('div', 'aif-plan-inspector');
+    const inspectorPane = el('section', 'aif-plan-pane');
+    inspectorPane.append(el('div', 'aif-plan-pane-head', 'STEP INSPECTOR'), inspector);
+    const columns = el('div', 'aif-plan-columns');
+    columns.append(chatPane, graphPane, inspectorPane);
+    node.append(header, columns);
+    host.append(node);
+    let request = '';
+    let draft = null;
+    let steps = [];
+    let selectedId = null;
+    let mode = 'next';
+    let pending = null;
+    let busy = false;
+    let overview = null;
+    let decisions = [];
+    const say = (text, kind = 'ai') => {
+        const item = el('div', `aif-plan-message aif-plan-message-${kind}`, text);
+        chat.append(item);
+        chat.scrollTop = chat.scrollHeight;
+        return item;
+    };
+    const syncControls = () => {
+        const openDecisions = overview ? 0 : decisions.filter(item => !item.answer && !item.skipped).length;
+        modeNext.classList.toggle('aif-plan-mode-on', mode === 'next');
+        modeFull.classList.toggle('aif-plan-mode-on', mode === 'full');
+        modeLabel.hidden = Boolean(overview);
+        modes.hidden = Boolean(overview);
+        addStep.hidden = Boolean(overview);
+        const placeholder = overview ? 'Ask for a change to this approved plan…' : 'Ask for a change to this plan…';
+        message.placeholder = placeholder;
+        message.setAttribute('aria-label', placeholder);
+        approve.hidden = Boolean(overview) && !(overview === null || overview === void 0 ? void 0 : overview.nextTitle);
+        approve.textContent = overview
+            ? `CREATE NEXT CELL · ${overview.nextTitle || ''}`
+            : openDecisions
+                ? `ANSWER ${openDecisions} DECISION${openDecisions === 1 ? '' : 'S'}`
+                : mode === 'next' ? 'APPROVE · CREATE FIRST CELL' : `APPROVE · CREATE ${steps.length} CELLS`;
+        approve.disabled = busy || Boolean(pending) || !steps.length || (!overview && openDecisions > 0);
+        if (overview) {
+            const total = steps.length;
+            const current = steps.filter(step => (overview === null || overview === void 0 ? void 0 : overview.statuses[step.id]) === 'current').length;
+            source.textContent = `${current} OF ${total} UP TO DATE`;
+        }
+        addStep.disabled = busy || Boolean(pending);
+        send.disabled = busy || Boolean(pending);
+        message.disabled = busy || Boolean(pending);
+        modeNext.disabled = busy;
+        modeFull.disabled = busy;
+        cancel.disabled = busy;
+    };
+    function setMode(next) {
+        mode = next;
+        syncControls();
+    }
+    const drawEdges = (shown) => {
+        const canvas = graph.querySelector('.aif-plan-canvas');
+        const svg = graph.querySelector('svg');
+        if (!canvas || !svg)
+            return;
+        const base = canvas.getBoundingClientRect();
+        svg.setAttribute('width', String(canvas.scrollWidth));
+        svg.setAttribute('height', String(canvas.scrollHeight));
+        svg.replaceChildren();
+        shown.forEach(step => step.depends_on.forEach(dependency => {
+            const from = canvas.querySelector(`[data-step="${CSS.escape(dependency)}"]`);
+            const to = canvas.querySelector(`[data-step="${CSS.escape(step.id)}"]`);
+            if (!from || !to)
+                return;
+            const a = from.getBoundingClientRect();
+            const b = to.getBoundingClientRect();
+            const x1 = a.left + a.width / 2 - base.left;
+            const y1 = a.bottom - base.top;
+            const x2 = b.left + b.width / 2 - base.left;
+            const y2 = b.top - base.top;
+            const bend = Math.max(12, (y2 - y1) / 2);
+            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            path.setAttribute('d', `M${x1},${y1} C${x1},${y1 + bend} ${x2},${y2 - bend} ${x2},${y2}`);
+            path.setAttribute('class', 'aif-plan-edge');
+            svg.append(path);
+        }));
+    };
+    const renderGraph = () => {
+        const shown = pending ? pending.steps : steps;
+        const removed = pending ? steps.filter(step => pending === null || pending === void 0 ? void 0 : pending.diff.removed.includes(step.id)) : [];
+        const canvas = el('div', 'aif-plan-canvas');
+        canvas.append(document.createElementNS('http://www.w3.org/2000/svg', 'svg'));
+        // Removed steps keep their dependencies so they stay at their old depth.
+        graphLevels([...shown, ...removed]).forEach(row => {
+            const rowNode = el('div', 'aif-plan-row');
+            row.forEach(step => {
+                const state = (pending === null || pending === void 0 ? void 0 : pending.diff.added.includes(step.id))
+                    ? 'added'
+                    : (pending === null || pending === void 0 ? void 0 : pending.diff.removed.includes(step.id))
+                        ? 'removed'
+                        : (pending === null || pending === void 0 ? void 0 : pending.diff.changed[step.id])
+                            ? 'changed'
+                            : '';
+                const card = button(`aif-plan-card${step.id === selectedId ? ' aif-plan-card-selected' : ''}${state ? ` aif-plan-card-${state}` : ''}`, '', () => {
+                    selectedId = step.id;
+                    renderGraph();
+                    renderInspector();
+                });
+                card.dataset.step = step.id;
+                if (state)
+                    card.append(el('span', 'aif-plan-badge', state.toUpperCase()));
+                const stepStatus = overview === null || overview === void 0 ? void 0 : overview.statuses[step.id];
+                if (stepStatus)
+                    card.append(el('span', `aif-plan-status aif-plan-status-${stepStatus}`, STATUS_LABELS[stepStatus]));
+                if (!overview && decisions.some(item => item.step_id === step.id && !item.answer && !item.skipped)) {
+                    card.append(el('span', 'aif-plan-status aif-plan-status-stale', 'DECISION NEEDED'));
+                }
+                const needs = step.depends_on.join(', ') || 'none';
+                const gives = step.outputs.join(', ') || 'cell result';
+                card.append(el('span', 'aif-plan-step-id', step.id), el('strong', 'aif-plan-card-title', step.title || 'Untitled step'), el('span', 'aif-plan-card-purpose', step.purpose || 'Add a purpose in the inspector.'), el('span', 'aif-plan-card-io', `needs ${needs}  ·  gives ${gives}`), el('span', 'aif-plan-card-agent', step.agent_role));
+                rowNode.append(card);
+            });
+            canvas.append(rowNode);
+        });
+        graph.replaceChildren(canvas);
+        requestAnimationFrame(() => drawEdges(shown));
+    };
+    const updateSelected = (change) => {
+        const step = steps.find(item => item.id === selectedId);
+        if (!step)
+            return;
+        change(step);
+        // The contract changed, so previously generated code no longer applies.
+        step.code = '';
+        renderGraph();
+        callbacks.onPlanChange(steps, `Edited step: ${step.title || step.id}`, decisions);
+    };
+    const field = (label, value, disabled, onChange, multiline = false) => {
+        const wrapper = el('label', 'aif-plan-field');
+        wrapper.append(el('span', '', label));
+        const input = multiline ? el('textarea') : el('input');
+        input.value = value;
+        input.disabled = disabled;
+        input.addEventListener('change', () => onChange(input.value));
+        wrapper.append(input);
+        return wrapper;
+    };
+    function renderInspector() {
+        inspector.replaceChildren();
+        const shown = pending ? [...pending.steps, ...steps.filter(step => pending === null || pending === void 0 ? void 0 : pending.diff.removed.includes(step.id))] : steps;
+        const step = shown.find(item => item.id === selectedId);
+        if (!step) {
+            inspector.append(el('p', 'aif-plan-note', 'Select a step to see and edit its details.'));
+            return;
+        }
+        const locked = busy || Boolean(pending) || Boolean(overview);
+        inspector.append(el('span', 'aif-plan-step-id', step.id), field('Title', step.title, locked, value => updateSelected(item => { item.title = value.trim(); })), field('Purpose', step.purpose, locked, value => updateSelected(item => { item.purpose = value.trim(); }), true), field('Specialist', step.agent_role, locked, value => updateSelected(item => { item.agent_role = value.trim() || 'Notebook specialist'; })), field('Needs steps (comma-separated ids)', step.depends_on.join(', '), locked, value => updateSelected(item => { item.depends_on = splitList(value); })), field('Inputs', step.inputs.join(', '), locked, value => updateSelected(item => { item.inputs = splitList(value); })), field('Outputs', step.outputs.join(', '), locked, value => updateSelected(item => { item.outputs = splitList(value); })));
+        if (pending)
+            inspector.append(el('p', 'aif-plan-note', 'Apply or discard the proposed change before editing.'));
+        if (overview) {
+            const view = overview;
+            if (view.statuses[step.id] === 'missing') {
+                inspector.append(el('p', 'aif-plan-note', 'This step does not have a cell yet.'));
+            }
+            else {
+                inspector.append(el('p', 'aif-plan-note', 'To change this step, ask in the chat or use its cell agent.'), button('aif-plan-apply', 'GO TO CELL', () => view.onGoToCell(step.id)));
+            }
+            return;
+        }
+        const remove = button('aif-plan-danger', 'REMOVE STEP', () => {
+            var _a;
+            steps = steps.filter(item => item.id !== step.id);
+            steps.forEach(item => { item.depends_on = item.depends_on.filter(id => id !== step.id); });
+            decisions = decisions.filter(item => item.step_id !== step.id);
+            selectedId = ((_a = steps[0]) === null || _a === void 0 ? void 0 : _a.id) || null;
+            renderAll();
+            callbacks.onPlanChange(steps, `Removed step: ${step.title || step.id}`, decisions);
+        });
+        remove.disabled = locked;
+        inspector.append(remove);
+    }
+    const renderDecisions = () => {
+        decisionBox.replaceChildren();
+        decisionBox.hidden = Boolean(overview) || !decisions.length;
+        if (decisionBox.hidden)
+            return;
+        decisionBox.append(el('span', 'aif-plan-kicker', 'YOUR DECISIONS'));
+        const locked = busy || Boolean(pending);
+        decisions.forEach(decision => {
+            const card = el('article', 'aif-plan-decision');
+            const step = steps.find(item => item.id === decision.step_id);
+            card.append(el('strong', '', decision.question));
+            if (decision.why)
+                card.append(el('p', 'aif-plan-note', decision.why));
+            if (step)
+                card.append(el('span', 'aif-plan-card-agent', `Affects: ${step.title}`));
+            const options = el('div', 'aif-plan-decision-options');
+            const choose = (answer, skipped) => {
+                decision.answer = answer;
+                decision.skipped = skipped;
+                steps = withDecisionAnswers(steps, decisions);
+                renderAll();
+                callbacks.onPlanChange(steps, skipped ? `Skipped decision: ${decision.question}` : `Decision: ${answer}`, decisions);
+            };
+            decision.options.forEach(option => {
+                const pick = button(`aif-plan-decision-option${decision.answer === option ? ' aif-plan-decision-on' : ''}`, option, () => choose(option, false));
+                pick.setAttribute('aria-pressed', String(decision.answer === option));
+                pick.disabled = locked;
+                options.append(pick);
+            });
+            const skip = button(`aif-plan-decision-skip${decision.skipped ? ' aif-plan-decision-on' : ''}`, 'Let the AI choose', () => choose('', true));
+            skip.setAttribute('aria-pressed', String(decision.skipped));
+            skip.disabled = locked;
+            options.append(skip);
+            card.append(options);
+            decisionBox.append(card);
+        });
+    };
+    const renderAll = () => {
+        syncControls();
+        renderGraph();
+        renderInspector();
+        renderDecisions();
+    };
+    function addNewStep() {
+        let number = steps.length + 1;
+        while (steps.some(step => step.id === `step-${number}`))
+            number += 1;
+        const previous = steps[steps.length - 1];
+        const step = {
+            id: `step-${number}`,
+            title: 'New step',
+            purpose: '',
+            code: '',
+            depends_on: previous ? [previous.id] : [],
+            agent_role: 'Notebook specialist',
+            inputs: [],
+            outputs: [],
+            reports_to: 'global-supervisor'
+        };
+        steps = [...steps, step];
+        selectedId = step.id;
+        renderAll();
+        callbacks.onPlanChange(steps, 'Added a step', decisions);
+    }
+    const showRevision = (revision) => {
+        pending = revision;
+        const card = el('div', 'aif-plan-message aif-plan-message-ai');
+        card.append(el('p', '', revision.summary));
+        const list = el('ul', 'aif-plan-diff');
+        revision.diff.added.forEach(id => list.append(el('li', 'aif-plan-diff-added', `+ Add ${id}`)));
+        Object.entries(revision.diff.changed).forEach(([id, fields]) => list.append(el('li', 'aif-plan-diff-changed', `~ Change ${id}: ${fields.join(', ')}`)));
+        revision.diff.removed.forEach(id => list.append(el('li', 'aif-plan-diff-removed', `− Remove ${id}`)));
+        if (revision.diff.reordered)
+            list.append(el('li', 'aif-plan-diff-changed', '~ Reorder steps'));
+        card.append(list);
+        const stepTitle = (id) => { var _a; return ((_a = [...revision.steps, ...steps].find(step => step.id === id)) === null || _a === void 0 ? void 0 : _a.title) || id; };
+        if (revision.effects) {
+            const effects = el('ul', 'aif-plan-diff');
+            const { generate, remove, keep } = revision.effects;
+            if (generate.length)
+                effects.append(el('li', 'aif-plan-diff-changed', `Writes new code: ${generate.map(stepTitle).join(', ')}`));
+            if (remove.length)
+                effects.append(el('li', 'aif-plan-diff-removed', `Removes cell: ${remove.map(stepTitle).join(', ')}`));
+            effects.append(el('li', '', `Keeps ${keep.length} cell${keep.length === 1 ? '' : 's'} as written`));
+            card.append(el('span', 'aif-plan-kicker', 'NOTEBOOK CELLS'), effects);
+        }
+        const actions = el('div', 'aif-plan-actions');
+        const finish = (note) => {
+            actions.replaceChildren(el('span', 'aif-plan-resolved', note));
+            pending = null;
+            renderAll();
+        };
+        const applyToCells = async (newBranch) => {
+            if (!revision.effects)
+                return;
+            const buttons = Array.from(actions.querySelectorAll('button'));
+            buttons.forEach(item => { item.disabled = true; });
+            busy = true;
+            syncControls();
+            const working = say(revision.effects.generate.length ? `Writing ${revision.effects.generate.length} cell${revision.effects.generate.length === 1 ? '' : 's'}. A local model can take a minute or more…` : 'Updating the notebook…');
+            const problem = await callbacks.onApplyApproved({ steps: revision.steps, summary: revision.summary, instruction: revision.instruction, effects: revision.effects }, newBranch);
+            if (problem) {
+                working.remove();
+                busy = false;
+                buttons.forEach(item => { item.disabled = false; });
+                say(`Nothing was changed. ${problem}`, 'error');
+                syncControls();
+            }
+        };
+        const applyDraft = button('aif-plan-apply', 'APPLY', () => {
+            var _a;
+            const remaining = new Set(revision.steps.map(step => step.id));
+            const known = new Set(decisions.map(item => item.id));
+            decisions = [...decisions.filter(item => remaining.has(item.step_id)), ...revision.decisions.filter(item => !known.has(item.id))];
+            steps = withDecisionAnswers(revision.steps, decisions);
+            if (!steps.some(step => step.id === selectedId))
+                selectedId = ((_a = steps[0]) === null || _a === void 0 ? void 0 : _a.id) || null;
+            callbacks.onActivity('Global supervisor: plan revision applied.');
+            finish('APPLIED');
+            callbacks.onPlanChange(steps, `Chat revision: ${revision.summary}`.slice(0, 90), decisions);
+        });
+        if (revision.effects) {
+            actions.append(button('aif-plan-apply', 'APPLY AS NEW BRANCH', () => void applyToCells(true)), button('aif-plan-secondary', 'APPLY ON THIS BRANCH', () => void applyToCells(false)));
+        }
+        else {
+            actions.append(applyDraft);
+        }
+        actions.append(button('aif-plan-secondary', 'DISCARD', () => {
+            callbacks.onActivity('Global supervisor: plan revision discarded.');
+            finish('DISCARDED · PLAN UNCHANGED');
+        }));
+        card.append(actions);
+        chat.append(card);
+        chat.scrollTop = chat.scrollHeight;
+        renderAll();
+    };
+    const setBusy = (next) => {
+        busy = next;
+        renderAll();
+    };
+    const revise = async () => {
+        const instruction = message.value.trim();
+        if (!instruction || busy || pending)
+            return;
+        message.value = '';
+        say(instruction, 'user');
+        const thinking = say('Reassessing the plan…');
+        setBusy(true);
+        try {
+            const payload = overview ? { request, steps, instruction, cell_keys: overview.cellKeys } : { request, steps, instruction };
+            const result = await call('revise_plan_in_notebook', payload, 'plan revision', PLAN_TIMEOUT_MS);
+            thinking.remove();
+            const diff = result.diff;
+            if (!diff.added.length && !diff.removed.length && !Object.keys(diff.changed).length && !diff.reordered) {
+                say('That request would not change the plan.');
+                return;
+            }
+            busy = false;
+            showRevision({
+                steps: result.steps,
+                diff,
+                summary: String(result.summary),
+                decisions: (result.decisions || []),
+                instruction,
+                effects: result.effects
+            });
+        }
+        catch (error) {
+            thinking.remove();
+            say(`The plan is unchanged. ${error instanceof Error ? error.message : 'The planner did not respond.'}`, 'error');
+        }
+        finally {
+            setBusy(false);
+        }
+    };
+    async function approvePlan() {
+        if (!draft || busy || pending)
+            return;
+        setBusy(true);
+        try {
+            const result = await call('validate_plan_in_notebook', { steps }, 'plan validation', 15000);
+            if (!result.valid) {
+                say(`Fix this before approving: ${result.errors.join(' ')}`, 'error');
+                return;
+            }
+            hide();
+            callbacks.onApprove(result.steps, mode, draft.decision_point);
+        }
+        catch (error) {
+            say(`The plan was not approved. ${error instanceof Error ? error.message : 'Validation failed.'}`, 'error');
+        }
+        finally {
+            setBusy(false);
+        }
+    }
+    composer.addEventListener('submit', event => {
+        event.preventDefault();
+        void revise();
+    });
+    message.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            void revise();
+        }
+    });
+    // Keep typing and scrolling inside the planner away from notebook shortcuts.
+    node.addEventListener('keydown', event => event.stopPropagation());
+    function hide() {
+        node.hidden = true;
+    }
+    const open = (nextRequest, nextDraft, top) => {
+        var _a;
+        overview = null;
+        request = nextRequest;
+        draft = nextDraft;
+        steps = nextDraft.steps.map(step => ({ ...step }));
+        decisions = (nextDraft.decisions || []).map(item => ({ ...item }));
+        selectedId = ((_a = steps[0]) === null || _a === void 0 ? void 0 : _a.id) || null;
+        pending = null;
+        busy = false;
+        title.textContent = nextDraft.title;
+        source.textContent = nextDraft.source_label || (nextDraft.live ? `LIVE · ${nextDraft.model}` : 'SCRIPTED · NO MODEL');
+        source.classList.toggle('aif-plan-source-live', nextDraft.live && !nextDraft.source_label);
+        chat.replaceChildren();
+        say(nextRequest, 'user');
+        say(nextDraft.summary);
+        if (nextDraft.context.length)
+            say(`Notebook context attached: ${nextDraft.context.length} variable${nextDraft.context.length === 1 ? '' : 's'}.`);
+        node.style.top = `${top}px`;
+        node.hidden = false;
+        renderAll();
+    };
+    const showOverview = (nextRequest, planTitle, nextSteps, view, top, note) => {
+        var _a;
+        const contract = (list) => JSON.stringify(list.map(({ code: _code, ...rest }) => rest));
+        // Coming back to the same plan keeps an unapplied chat proposal.
+        if (overview && pending && contract(steps) === contract(nextSteps)) {
+            overview = view;
+            node.style.top = `${top}px`;
+            node.hidden = false;
+            renderAll();
+            return;
+        }
+        overview = view;
+        draft = null;
+        decisions = [];
+        pending = null;
+        busy = false;
+        request = nextRequest;
+        steps = nextSteps.map(step => ({ ...step }));
+        if (!steps.some(step => step.id === selectedId))
+            selectedId = ((_a = steps[0]) === null || _a === void 0 ? void 0 : _a.id) || null;
+        title.textContent = planTitle || 'Approved plan';
+        source.classList.remove('aif-plan-source-live');
+        chat.replaceChildren();
+        if (nextRequest)
+            say(nextRequest, 'user');
+        say('This is your approved plan. Select a step to see its status, or ask for a change below. You will see what happens to your cells before anything is applied.');
+        if (note)
+            say(note);
+        node.style.top = `${top}px`;
+        node.hidden = false;
+        renderAll();
+    };
+    const refreshOverview = (view) => {
+        if (!overview || node.hidden)
+            return;
+        const changed = JSON.stringify([overview.statuses, overview.nextTitle]) !== JSON.stringify([view.statuses, view.nextTitle]);
+        overview = view;
+        if (changed)
+            renderAll();
+    };
+    // Returns to a draft the user closed, including any unapplied chat proposal.
+    const reopen = (top) => {
+        if (!draft || overview)
+            return false;
+        node.style.top = `${top}px`;
+        node.hidden = false;
+        renderAll();
+        return true;
+    };
+    return { open, showOverview, refreshOverview, reopen, hide, isOpen: () => !node.hidden };
+}
+//# sourceMappingURL=planWorkspace.js.map

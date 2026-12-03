@@ -1145,3 +1145,145 @@ measured rate.
 - Should options be required to name a concrete method, and should
   validation check for undefined names in revised code?
 - Should the Q&A be kept with the cell, alongside future version history?
+
+## 2026-11-23 — Branching centralized in the high-level planner
+
+### Decision
+Review feedback found cell-level branching too complex for this stage. The
+cell agent no longer creates branches. It generates a candidate revision; if
+that candidate can change what later cells compute, the planner presents
+"keep current" and "apply revision" as branches and finalizes the user's
+choice back to the cell (candidate generation → planner review).
+
+### Implementation notes
+- Impact detection is static and conservative. Unparseable cells count as
+  affected, and in-place edits such as `inplace=True` count as writes.
+- Side-by-side runs use isolated kernels seeded with copies of notebook values.
+  An output is labeled "same" only when value digests match.
+- A revision is dropped if its cell changed during review.
+- This builds on merged `main` and does not depend on the unmerged option
+  preview branch.
+
+### Verification
+- Browser test with a local fake model covered apply, keep, and a cell edited
+  during review.
+- Browser test with `qwen2.5-coder:7b` via local Ollama: a revision changing
+  `df` opened planner review, the comparison showed `df`, `score`, and `final`
+  as different with notebook variables unchanged, and applying it updated the
+  cell. A comment-only revision skipped the planner.
+- Those Ollama runs used controlled downstream cells. With the unmodified
+  planner cells, comparison reported `ModuleNotFoundError: pandas` because
+  pandas is not a project dependency. A revision reached through a clarifying
+  question, and hosted models, have not been tested.
+
+### Limitations and open questions
+- Static analysis can miss side effects hidden inside helpers or libraries.
+- The planner compares the current cell with one candidate; it does not yet
+  ask the model for additional alternatives.
+- Functions and classes defined in the notebook cannot be copied to a branch
+  kernel, so comparisons that need them report an error.
+- How should this merge with the option preview work, which also runs
+  candidates in isolated kernels?
+
+## 2026-11-23 — Live plan review before cell creation
+
+### Decision
+The original question now produces a reviewable plan before any notebook cell
+exists, following the planner mockup: supervisor chat, dependency graph,
+editable step inspector, and a Next step / Full plan mode. The planner writes
+step contracts only; each cell agent writes code after approval. A failed live
+plan is reported and is never replaced with a scripted plan. Planner comparison
+now docks at the right because content above Jupyter's windowed cell scroller
+could not scroll.
+
+### Verification
+- With `qwen2.5-coder:7b` via Ollama, an 8-step plan took about 82 s, a chat
+  revision about 50 s, and approval created the first cell in about 5 s.
+- A local fake model verified Full plan cell creation and docked panel scrolling.
+
+### Limitations observed
+- The model can make unrequested edits during chat revision. In testing it
+  reverted a user-edited title and replaced a step to stay within the 8-step
+  limit. Both appeared in the preview before APPLY.
+- Plans cannot yet be revised after their cells have been created.
+- Starting a new plan still removes earlier generated cells (existing behavior).
+  The version tree below now keeps a recoverable copy.
+
+## 2026-11-23 — Version tree for plans and generated cells
+
+### Decision
+The planner owns a branching history stored in notebook metadata. Plan changes,
+created cells, cell revisions, and edits detected at run or switch time become
+versions. A planner review keeps the unchosen outcome as a branch. Editing from
+an older version starts a new branch, and restoring adds a new version rather
+than rewriting history.
+
+### Scope
+Versions store the plan, generated cell code, short output summaries, and saved
+comparison results. They do not store kernel variables, so cells must be rerun
+after switching. Hand-written cells without planner metadata are not versioned
+and are left in place by checkout.
+
+### Verification
+- Unit tests cover commits, branches, reviews, restore, checkout, and stored data.
+- A browser test with a local fake model covered review branching, switching,
+  automatic branch creation, comparison, restore, and reload.
+- A browser test with `qwen2.5-coder:7b` covered a live plan, first-cell version,
+  and reload.
+- Browser testing found that overlapping saves caused Jupyter's "File Changed"
+  dialog; version saves now wait and collapse into one write.
+
+### Limitations and open questions
+- History is limited to 200 versions and 4 MB per notebook.
+- Should hand-written cells join the tree once the team settles identity rules?
+- Should a saved history be stripped before notebooks are shared or committed?
+
+## 2026-11-23 — Downstream impact review in the planner
+
+### Decision
+A cell revision that can affect later cells now opens a planner page showing
+the changed variables and dependency path. The user can continue on the current
+branch, make a new branch with reviewed suggestions for later cells, or keep the
+current code and save the revision as an alternative. ASK AGENT never edits
+code; its answer can be turned into a revision that follows the same path.
+
+### Verification
+- Unit tests cover dependency paths, suggestion validation, and branch history.
+- A browser test with a local fake model covered back, keep, continue, new
+  branch, and the ASK AGENT path.
+- With `qwen2.5-coder:7b`, changing `df` from a list to a dict produced working
+  updates for two later cells, and the comparison ran on both branches.
+
+### Limitations observed
+- The model can make unrequested edits. In testing it changed a downstream
+  label from `count: {score}` to `count: {score + 1}`, so suggestions must be
+  reviewed and can be excluded individually.
+- Hand-written downstream cells are flagged but not rewritten.
+- Only cell revisions trigger this page. Direct typing in a cell does not.
+
+## 2026-11-23 — Shared planner navigation and step status
+
+### Decision
+An audit against the 14 planner user stories found that users could not return
+to a plan after approving it. A persistent Plan, Notebook, and Versions bar now
+connects those views and shows the current branch and version. An approved plan
+opens as a read-only overview with each step marked not created, needs run, or
+up to date. A single action runs the generated cells that need it.
+
+Suggested downstream updates and their checkbox choices now survive leaving the
+impact page, unless the code they were generated from changes. Placeholder UI
+was removed: the hardcoded notebook and kernel names, the view chip, and the
+inactive VIEW and FORK buttons.
+
+### Verification
+- `make test` passed with 98 tests and 19 subtests.
+- A browser test with a local fake model covered draft close and reopen, cell
+  creation from the overview, status changes, go to cell, kept suggestions,
+  continue on branch, running stale cells, versions, and kernel restart.
+
+### Limitations observed
+- Step status follows the plan's declared dependencies, so a wrong dependency
+  can produce a wrong status.
+- Run records are per page session. After a reload, cells show as needing a run.
+- The run action covers generated cells only, not hand-written cells.
+- Approved steps still cannot be revised from the plan page.
