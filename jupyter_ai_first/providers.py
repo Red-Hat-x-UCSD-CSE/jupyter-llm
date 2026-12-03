@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .branches import BranchExperiment, GeneratedCell, ImplementationBranch
+from .missing_imports import add_missing_imports
 
 
 class ProviderError(RuntimeError):
@@ -83,12 +84,22 @@ CLARIFICATION_MAX_OPTIONS = 4
 CLARIFICATION_MAX_OPTION_LENGTH = 80
 
 
-def refinement_payload(result: CellRevision | CellClarification) -> dict[str, Any]:
-    """Serialize a refine result for the notebook View with an explicit kind."""
+def refinement_payload(result: CellRevision | CellClarification, available: Any = None) -> dict[str, Any]:
+    """Serialize a refine result for the notebook View with an explicit kind.
+
+    ``available`` is the notebook's namespace (names earlier cells defined).
+    When given, conventional aliases the code uses but nothing defines, such
+    as ``np``, are imported at the top and the summary says so.
+    """
 
     if isinstance(result, CellClarification):
         return {"kind": "clarification", "question": result.question, "options": list(result.options)}
-    return {"kind": "revision", "code": result.code, "summary": result.summary}
+    code, summary = result.code, result.summary
+    if available is not None:
+        code, added = add_missing_imports(code, available=available)
+        if added:
+            summary = f"{summary.rstrip()} Added {', '.join(added)}.".strip()
+    return {"kind": "revision", "code": code, "summary": summary}
 
 
 @dataclass(frozen=True)
@@ -869,7 +880,8 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
                         "The global supervisor owns workflow order, dependencies, and approval. "
                         f"You may revise only this cell. {response_contract} Preserve the cell's purpose, "
                         "declared inputs, declared outputs, and prior-cell dependencies. "
-                        "Use only current notebook variables or prior cells. Do not download "
+                        "Use only current notebook variables or prior cells. Import every module "
+                        "the code uses at the top of the cell (for example, import numpy as np). Do not download "
                         "data, read files, install packages, or pretend to execute code."
                     ),
                 },
