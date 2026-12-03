@@ -191,8 +191,24 @@
 /* Clarifying question (Fiona): shown instead of the revision preview. */
 .aif-cell-agent-clarify { box-sizing: border-box; width: 100%; margin-top: 8px; padding: 8px; border: 1px solid #d1c7ed; border-radius: 5px; background: #f7f4ff; }
 .aif-cell-agent-clarify-question { margin-top: 4px; color: #212630; font-size: 9px; font-weight: 600; line-height: 1.4; }
+/* Option cards sit side by side and wrap to new rows on narrow cells. */
 .aif-cell-agent-clarify-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
-.aif-cell-agent-clarify-option { max-width: 100%; padding: 6px 9px; border: 1px solid #735cb8; border-radius: 5px; background: #fff; color: #735cb8; font: 700 8px Inter, sans-serif; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.aif-option-card { box-sizing: border-box; display: flex; flex: 1 1 200px; flex-direction: column; gap: 5px; min-width: 0; padding: 7px; border: 1px solid #d1c7ed; border-radius: 5px; background: #fff; }
+.aif-option-card-failed { border-color: #e2b4b4; }
+.aif-option-card-label { color: #212630; font-size: 9px; line-height: 1.35; overflow-wrap: anywhere; }
+.aif-option-card-preview { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 0; }
+.aif-option-card-note { color: #338f66; font-size: 9px; font-weight: 700; line-height: 1.35; }
+.aif-option-card-meta, .aif-option-card-sample, .aif-option-card-status { color: #667080; font-size: 8px; line-height: 1.4; }
+.aif-option-card-sample { font-style: italic; }
+.aif-option-card-kicker { color: #b04646; font-size: 8px; font-weight: 800; letter-spacing: .04em; }
+.aif-option-card-error { color: #8a3434; font: 8px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.aif-option-card-table { max-width: 100%; max-height: 140px; overflow: auto; border: 1px solid #eee8fa; border-radius: 3px; }
+.aif-option-card-table table { border-collapse: collapse; font: 8px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.aif-option-card-table th, .aif-option-card-table td { padding: 2px 5px; border-bottom: 1px solid #f0ecf8; text-align: right; white-space: nowrap; }
+.aif-option-card-table thead th { position: sticky; top: 0; background: #f7f4ff; color: #40566e; }
+.aif-option-card-table tbody th { color: #8a93a3; font-weight: 400; }
+.aif-option-card-nan { color: #b04646; }
+.aif-cell-agent-clarify-option { align-self: flex-start; max-width: 100%; padding: 6px 9px; border: 1px solid #735cb8; border-radius: 5px; background: #fff; color: #735cb8; font: 700 8px Inter, sans-serif; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .aif-cell-agent-clarify-option:hover, .aif-cell-agent-clarify-option:focus { background: #f2edff; box-shadow: 0 0 0 2px #ece5ff; outline: none; }
 .aif-cell-agent-clarify-hint { margin-top: 7px; color: #667080; font-size: 8px; line-height: 1.4; }
 

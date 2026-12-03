@@ -136,6 +136,41 @@ class CellClarificationTests(unittest.TestCase):
         self.assertEqual(result.question, "Drop or fill?")
         self.assertEqual(result.options, ("Drop rows", "Fill with median"))
 
+    def test_options_carry_code_from_the_same_reply(self):
+        provider = _provider_replying({
+            "question": "Drop rows with missing values, or fill them?",
+            "options": [
+                {"label": "Drop rows", "code": "data = df.dropna()"},
+                {"label": "Fill with median", "code": "data = df.fillna(df.median(numeric_only=True))"},
+            ],
+        })
+
+        result = _refine(provider)
+
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(result.options, ("Drop rows", "Fill with median"))
+        self.assertEqual(result.option_code, ("data = df.dropna()", "data = df.fillna(df.median(numeric_only=True))"))
+        self.assertEqual(result.option_problems, (None, None))
+
+    def test_bad_option_code_disables_only_that_option(self):
+        provider = _provider_replying({
+            "question": "Drop or fill?",
+            "options": [
+                {"label": "Drop rows", "code": "data = df.dropna()"},
+                {"label": "Fill in place", "code": "df.fillna(0, inplace=True)"},
+                {"label": "Broken", "code": "data = df.dropna("},
+                "Ask me later",
+            ],
+        })
+
+        result = _refine(provider)
+
+        self.assertEqual(result.option_code[0], "data = df.dropna()")
+        self.assertEqual(result.option_code[1:], (None, None, None))
+        self.assertIn("declares outputs not assigned", result.option_problems[1])
+        self.assertIn("invalid Python", result.option_problems[2])
+        self.assertIn("no code", result.option_problems[3])
+
     def test_deterministic_provider_never_asks(self):
         result = DeterministicProvider().refine_cell(
             request="handle the missing values",
@@ -149,8 +184,16 @@ class CellClarificationTests(unittest.TestCase):
 
     def test_payload_is_tagged_with_kind_for_the_view(self):
         self.assertEqual(
-            refinement_payload(CellClarification(question="Drop or fill?", options=("Drop", "Fill"))),
-            {"kind": "clarification", "question": "Drop or fill?", "options": ["Drop", "Fill"]},
+            refinement_payload(CellClarification(
+                question="Drop or fill?",
+                options=("Drop", "Fill"),
+                option_code=("data = df.dropna()", None),
+                option_problems=(None, "The agent wrote no code for this option."),
+            )),
+            {"kind": "clarification", "question": "Drop or fill?", "options": [
+                {"label": "Drop", "code": "data = df.dropna()", "problem": None},
+                {"label": "Fill", "code": None, "problem": "The agent wrote no code for this option."},
+            ]},
         )
         self.assertEqual(
             refinement_payload(CellRevision(code="data = df", summary="Same.")),

@@ -238,10 +238,22 @@ async function refineCellWithNotebookKernel(panel, request, spec, currentCode, p
 function parseCellRefinement(payload) {
     if ((payload === null || payload === void 0 ? void 0 : payload.kind) === 'clarification') {
         const question = typeof payload.question === 'string' ? payload.question.trim() : '';
-        const options = Array.isArray(payload.options) ? payload.options.filter((option) => typeof option === 'string' && option.trim()) : [];
+        const rawOptions = Array.isArray(payload.options) ? payload.options : [];
+        const options = rawOptions
+            .map((option) => {
+            const label = typeof (option === null || option === void 0 ? void 0 : option.label) === 'string' ? option.label.trim() : '';
+            if (!label)
+                return null;
+            return {
+                label,
+                code: typeof option.code === 'string' && option.code.trim() ? option.code : null,
+                problem: typeof option.problem === 'string' && option.problem ? option.problem : null
+            };
+        })
+            .filter((option) => option !== null);
         // The Python provider already validates this; re-check so a malformed
         // payload is reported as an error instead of rendering a broken question.
-        if (!question || options.length < 2 || options.length > 4 || options.length !== payload.options.length) {
+        if (!question || options.length < 2 || options.length > 4 || options.length !== rawOptions.length) {
             throw new Error('The localized cell agent returned a malformed clarifying question');
         }
         return { kind: 'clarification', question, options };
@@ -250,32 +262,165 @@ function parseCellRefinement(payload) {
         throw new Error('The localized cell refinement returned no code');
     return { kind: 'revision', code: payload.code, summary: String(payload.summary || 'Revision proposed for review.') };
 }
-// Fiona: the clarifying-question block of the cell agent panel. It only
-// renders the agent's question; decorateNotebookCells decides what an
-// answer does. Kept outside decorateNotebookCells to avoid merge conflicts.
+// Run each option's code on copies of its inputs in separate preview kernels
+// (jupyter_ai_first/option_preview.py). Results stream back one JSON line per
+// option as each finishes, so one slow option does not hold back the others.
+// The call is a single expression: it assigns no names in the user's
+// namespace, and store_history is off so the execution count and `_` stay put.
+async function previewOptionsWithNotebookKernel(panel, codes, declaredOutputs, onPreview) {
+    const kernel = await notebookKernel(panel, 'option preview');
+    const request = JSON.stringify({ codes, declared_outputs: declaredOutputs });
+    const code = `__import__('jupyter_ai_first.option_preview', fromlist=['_']).preview_options_in_notebook(${JSON.stringify(request)})`;
+    const marker = '__AIF_PREVIEW__';
+    let buffer = '';
+    let kernelError = '';
+    let done = false;
+    const reported = new Set();
+    const consume = (text) => {
+        buffer += text;
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        lines.forEach(line => {
+            const start = line.indexOf(marker);
+            if (start < 0)
+                return;
+            try {
+                const payload = JSON.parse(line.slice(start + marker.length));
+                if (payload.done) {
+                    done = true;
+                }
+                else if (Number.isInteger(payload.option) && !reported.has(payload.option)) {
+                    reported.add(payload.option);
+                    onPreview(payload);
+                }
+            }
+            catch (_a) {
+                // Ignore a garbled line; its option is reported as missing below.
+            }
+        });
+    };
+    const future = kernel.requestExecute({ code, store_history: false });
+    future.onIOPub = (message) => {
+        var _a, _b, _c, _d, _e;
+        if (((_a = message.header) === null || _a === void 0 ? void 0 : _a.msg_type) === 'stream')
+            consume(((_b = message.content) === null || _b === void 0 ? void 0 : _b.text) || '');
+        if (((_c = message.header) === null || _c === void 0 ? void 0 : _c.msg_type) === 'error')
+            kernelError = `${((_d = message.content) === null || _d === void 0 ? void 0 : _d.ename) || 'Kernel error'}: ${((_e = message.content) === null || _e === void 0 ? void 0 : _e.evalue) || ''}`;
+    };
+    let failure = '';
+    try {
+        // Kernel startup + per-option run limit (20 s) + summary, with margin.
+        await Promise.race([
+            future.done,
+            new Promise((_resolve, reject) => window.setTimeout(() => reject(new Error('Option previews timed out')), 90000))
+        ]);
+        consume('\n');
+        if (kernelError)
+            failure = kernelError;
+        else if (!done)
+            failure = 'The preview did not finish';
+    }
+    catch (error) {
+        failure = kernelError || (error instanceof Error ? error.message : 'The preview did not return a response');
+    }
+    // Every option gets an outcome, even when the whole request failed.
+    codes.forEach((_code, index) => {
+        if (!reported.has(index))
+            onPreview({ option: index, status: 'error', error: failure || 'No preview was returned for this option' });
+    });
+}
+function renderOptionPreview(target, preview) {
+    target.replaceChildren();
+    target.classList.toggle('aif-option-card-failed', preview.status === 'error' || preview.status === 'timeout');
+    if (preview.status === 'skipped') {
+        target.append(html('div', 'aif-option-card-status', preview.error || 'No code to preview.'));
+        return;
+    }
+    if (preview.status !== 'ok') {
+        target.append(html('div', 'aif-option-card-kicker', preview.status === 'timeout' ? 'TIMED OUT' : 'ERROR'), html('div', 'aif-option-card-error', preview.error || 'The option failed to run.'));
+        return;
+    }
+    if (!preview.result || !preview.shape) {
+        target.append(html('div', 'aif-option-card-status', 'Ran without errors. No table result to preview.'));
+        return;
+    }
+    target.append(html('div', 'aif-option-card-note', preview.note || ''));
+    const missing = Object.entries(preview.missing_columns || {})
+        .slice(0, 4)
+        .map(([column, count]) => `${column} ${count.toLocaleString()}`)
+        .join(', ');
+    const [rows, columns] = preview.shape;
+    target.append(html('div', 'aif-option-card-meta', `${preview.result}: ${rows.toLocaleString()} × ${columns.toLocaleString()}  ·  ` +
+        `${(preview.missing_total || 0).toLocaleString()} missing${missing ? ` (${missing})` : ''}`));
+    if (preview.sample) {
+        target.append(html('div', 'aif-option-card-sample', `Preview on a random ${preview.sample.rows.toLocaleString()} of ${preview.sample.total_rows.toLocaleString()} rows of ${preview.sample.name}.`));
+    }
+    const tableWrap = html('div', 'aif-option-card-table');
+    const table = document.createElement('table');
+    const headRow = document.createElement('tr');
+    ['', ...(preview.columns || []), ...(preview.hidden_columns ? [`+${preview.hidden_columns}`] : [])]
+        .forEach(name => headRow.append(html('th', '', name)));
+    const body = document.createElement('tbody');
+    (preview.rows || []).forEach(row => {
+        const tr = document.createElement('tr');
+        row.forEach((value, index) => tr.append(html(index === 0 ? 'th' : 'td', value === 'NaN' ? 'aif-option-card-nan' : '', value)));
+        if (preview.hidden_columns)
+            tr.append(html('td', '', '…'));
+        body.append(tr);
+    });
+    const head = document.createElement('thead');
+    head.append(headRow);
+    table.append(head, body);
+    tableWrap.append(table);
+    target.append(tableWrap);
+}
+// Fiona: the clarifying-question block of the cell agent panel. It renders
+// the agent's question as one card per option with a preview of that
+// option's result; decorateNotebookCells decides what choosing one does.
+// Kept outside decorateNotebookCells to avoid merge conflicts.
 function buildClarificationBlock() {
     const node = html('div', 'aif-cell-agent-clarify');
     node.hidden = true;
     const questionText = html('div', 'aif-cell-agent-clarify-question');
     const optionRow = html('div', 'aif-cell-agent-clarify-options');
-    const hint = html('div', 'aif-cell-agent-clarify-hint', 'None of these? Type your own instruction above and click Refine.');
+    const hint = html('div', 'aif-cell-agent-clarify-hint', 'Each preview runs on a copy of the inputs; your notebook variables are unchanged. None of these? Type your own instruction above and click Refine.');
     node.append(html('span', 'aif-cell-agent-kicker', 'AGENT QUESTION'), questionText, optionRow, hint);
+    // Bumped on every show/hide so a preview that arrives late for an older
+    // question is ignored instead of filling the wrong card.
+    let generation = 0;
     const hide = () => {
+        generation += 1;
         node.hidden = true;
         optionRow.replaceChildren();
     };
-    const show = (question, options, onAnswer) => {
+    const show = (question, options, onChoose) => {
+        generation += 1;
+        const current = generation;
         questionText.textContent = question;
-        optionRow.replaceChildren(...options.map(option => {
-            const button = html('button', 'aif-cell-agent-clarify-option', option);
-            button.type = 'button';
-            button.addEventListener('click', () => {
+        const previewTargets = options.map(option => {
+            const card = html('article', 'aif-option-card');
+            const preview = html('div', 'aif-option-card-preview');
+            preview.append(html('div', 'aif-option-card-status', option.code ? 'Running on a copy of the inputs…' : `No preview: ${option.problem || 'the agent wrote no code for this option.'}`));
+            const choose = html('button', 'aif-cell-agent-clarify-option', 'USE THIS OPTION');
+            choose.type = 'button';
+            choose.setAttribute('aria-label', `Use option: ${option.label}`);
+            choose.addEventListener('click', () => {
+                const index = options.indexOf(option);
                 hide();
-                onAnswer(option);
+                onChoose(index);
             });
-            return button;
-        }));
+            card.append(html('strong', 'aif-option-card-label', option.label), preview, choose);
+            return preview;
+        });
+        optionRow.replaceChildren(...previewTargets.map(target => target.parentElement));
         node.hidden = false;
+        return (preview) => {
+            var _a;
+            const target = previewTargets[preview.option];
+            if (current !== generation || !target || !((_a = options[preview.option]) === null || _a === void 0 ? void 0 : _a.code))
+                return;
+            renderOptionPreview(target, preview);
+        };
     };
     return { node, show, hide };
 }
@@ -674,10 +819,34 @@ function decorateNotebookCells(panel, specs, onActivity, onBranchRequest) {
                 const result = await refineCellWithNotebookKernel(panel, text, spec, currentCode, priorCellIds, answered && { question: answered.question, answer: answered.answer });
                 if (result.kind === 'clarification') {
                     pendingRevision = null;
-                    clarify.show(result.question, result.options, answer => void refineCell({ request: text, question: result.question, answer }));
-                    response.textContent = 'The agent needs one decision before revising. The native cell is unchanged.';
+                    const showPreview = clarify.show(result.question, result.options, index => {
+                        const chosen = result.options[index];
+                        if (!chosen)
+                            return;
+                        // No usable code for this option: ask the agent again with the answer.
+                        if (!chosen.code) {
+                            void refineCell({ request: text, question: result.question, answer: chosen.label });
+                            return;
+                        }
+                        // The other options' code is dropped; this one becomes a normal
+                        // reviewable revision, so APPLY / DISCARD work as before.
+                        pendingRevision = { code: chosen.code, summary: `Option chosen: ${chosen.label}` };
+                        revisionSummary.textContent = pendingRevision.summary;
+                        revisionPreview.textContent = pendingRevision.code;
+                        revision.hidden = false;
+                        response.textContent = 'Revision proposed. Review the code below; the native cell is unchanged until you apply it.';
+                        state.textContent = 'REVIEW';
+                        onActivity(`${spec.agent_role} → Global supervisor: user chose "${chosen.label}" for ${spec.title}; revision ready for approval`);
+                    });
+                    response.textContent = 'The agent needs one decision before revising. Compare the previews below; the native cell is unchanged.';
                     state.textContent = 'QUESTION';
                     onActivity(`${spec.agent_role} → Global supervisor: clarifying question asked in ${spec.title}`);
+                    const codes = result.options.map(option => option.code);
+                    if (codes.some(Boolean)) {
+                        void previewOptionsWithNotebookKernel(panel, codes, spec.outputs, showPreview).catch(error => {
+                            codes.forEach((_code, option) => showPreview({ option, status: 'error', error: error instanceof Error ? error.message : 'Preview unavailable' }));
+                        });
+                    }
                     return;
                 }
                 pendingRevision = result;

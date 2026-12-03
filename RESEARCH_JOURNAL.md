@@ -1145,3 +1145,74 @@ measured rate.
 - Should options be required to name a concrete method, and should
   validation check for undefined names in revised code?
 - Should the Q&A be kept with the cell, alongside future version history?
+
+## 2026-11-22 — Compare clarifying options by their results
+
+### Intervention
+- When the cell agent asks a clarifying question, each option now carries the
+  complete revised cell code, returned in the same model call as the question
+  (shape 2 is `{"question", "options": [{"label", "code"}]}`).
+- The panel shows one card per option, side by side and wrapping on narrow
+  cells. Each card has the label, a one-line note on how the option changes the
+  data, and a preview: shape, missing values per column, and the first 5 rows.
+- "Use this option" turns that option's code into the normal APPLY / DISCARD
+  revision and drops the other options. An option whose code is missing or
+  fails the cell contract shows why, and choosing it falls back to the answered
+  refine request from the previous change.
+
+### Boundaries
+- Each option runs in its own short-lived kernel (`option_preview.py`), seeded
+  with pickled copies of the notebook variables its code reads. The notebook
+  namespace is only read: the extension calls a single expression with
+  `store_history=False`, so no helper names, `_`, or execution count change.
+  This was checked in a live kernel, with `inplace=True` and reassigning
+  options against the user's `df`.
+- Chosen over deep-copying into a namespace inside the notebook kernel: a
+  separate process keeps global side effects (RNG state, imports, module
+  attributes) out of the notebook, and a slow option can be stopped by killing
+  its kernel (20 s limit). A thread inside the notebook kernel cannot be
+  stopped. This isolates the comparison but is not a security sandbox: option
+  code can still touch files or the network.
+- The note is computed from the actual run (for example, "Removes 5 of 7 rows;
+  missing values 5 → 0", or "Changes 1 value in age"), not written by the model,
+  so a card cannot contradict its own preview.
+- DataFrames over 1,000 rows are previewed on a seeded random sample in
+  original row order, and the card says so. A first-1,000-rows sample was tried
+  first and rejected: with missing values only at the end of the data, every
+  option showed "No change to the data".
+- All options use the same random seed. The deterministic provider still never
+  asks a question.
+
+### Evidence (qwen2.5-coder:7b via Ollama, planner cell `data` → `df`)
+- Three ambiguous requests all returned a question with code for every option
+  in one call (9–18 s). Previews for all options finished in about 1 s.
+- "handle the missing values": the drop and mode options previewed; the mean
+  and median options failed with `TypeError` on the string column. This is the
+  kind of difference the user could not see from the labels alone.
+- "deal with the missing city values": 3 of 4 options came back as
+  `inplace=True` calls on `df['city']` (two `fillna`, one `interpolate`) that
+  never assign `df`, so they fail the declared-output contract (see the
+  2026-11-11 limitations). Those cards show the reason and fall back to an
+  answered request.
+
+### Browser test (JupyterLab, deterministic planner + Ollama for refine)
+- Scripted run against a 3,000-row `data` and a user-authored
+  `df = data.copy()` cell: "handle the missing values" showed 4 cards side by
+  side (3 in the first row, 1 wrapped). Two cards previewed, on a random
+  1,000-row sample, and two showed the `TypeError`. The cell stayed unchanged
+  until an option was chosen.
+- "Use this option" showed the option's code as a revision; APPLY wrote it to
+  the cell, and DISCARD on a later choice left the cell unchanged.
+- Fiona also checked the feature by hand and reported no problems.
+- Not resolved: at a 700 px wide window the cards stacked one per row, but each
+  was about 880 px tall. The cause was not investigated (it may be the layout
+  or the test setup).
+
+### Open questions
+- The notebook kernel is busy while previews run (about 1 s here, at most
+  about 30 s), so a cell the user runs meanwhile waits. Should previews run in
+  a background thread instead?
+- Should option code be checked for `inplace=True` and corrected before
+  preview, given how often the 7B model produces it?
+- Asking for code for every option makes the first refine reply longer. Watch
+  the 30 s refine limit on larger cells.

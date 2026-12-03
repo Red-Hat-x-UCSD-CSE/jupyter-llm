@@ -76,6 +76,13 @@ class CellClarification:
 
     question: str
     options: tuple[str, ...]
+    # Aligned with ``options``: the revised cell the agent wrote for each
+    # choice, so the View can preview results before the user picks. ``None``
+    # when the agent sent no code or the code failed the cell contract; the
+    # reason is in ``option_problems`` and choosing that option falls back to
+    # an answered refine request.
+    option_code: tuple[str | None, ...] = ()
+    option_problems: tuple[str | None, ...] = ()
 
 
 CLARIFICATION_MIN_OPTIONS = 2
@@ -87,7 +94,15 @@ def refinement_payload(result: CellRevision | CellClarification) -> dict[str, An
     """Serialize a refine result for the notebook View with an explicit kind."""
 
     if isinstance(result, CellClarification):
-        return {"kind": "clarification", "question": result.question, "options": list(result.options)}
+        options = [
+            {
+                "label": label,
+                "code": result.option_code[index] if index < len(result.option_code) else None,
+                "problem": result.option_problems[index] if index < len(result.option_problems) else None,
+            }
+            for index, label in enumerate(result.options)
+        ]
+        return {"kind": "clarification", "question": result.question, "options": options}
     return {"kind": "revision", "code": result.code, "summary": result.summary}
 
 
@@ -828,9 +843,12 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
             response_contract = (
                 "Return only valid JSON in one of two shapes. "
                 'Shape 1, a revision: {"code": "...", "summary": "..."}. '
-                'Shape 2, a clarifying question: {"question": "...", "options": ["...", "..."]} '
-                f"with {CLARIFICATION_MIN_OPTIONS} to {CLARIFICATION_MAX_OPTIONS} short, "
-                "distinct options and no code. "
+                'Shape 2, a clarifying question: {"question": "...", "options": '
+                '[{"label": "...", "code": "..."}, {"label": "...", "code": "..."}]} '
+                f"with {CLARIFICATION_MIN_OPTIONS} to {CLARIFICATION_MAX_OPTIONS} options. "
+                "Each label is short and distinct; each code is the complete revised "
+                "cell for that choice, so the user can compare the results before "
+                "choosing. "
                 "Before writing code, decide: does the request leave open a choice "
                 "between methods that would give different results (for example, "
                 "dropping versus filling missing values, or which outlier rule to use)? "
@@ -885,36 +903,9 @@ Prefer multiple small cells with explicit dependencies over one opaque cell.
                 raise ProviderError(
                     "The localized cell agent asked another question instead of returning code"
                 )
-            return _clarification_from_payload(payload)
-        code = payload.get("code")
-        if not isinstance(code, str) or not code.strip():
-            raise ProviderError("The localized cell agent returned no revised code")
-        try:
-            ast.parse(code, mode="exec")
-        except SyntaxError as error:
-            raise ProviderError(f"The localized cell agent returned invalid Python: {error.msg}") from error
-        revised_cell = GeneratedCell(
-            id=cell.id,
-            title=cell.title,
-            purpose=cell.purpose,
-            code=code.strip(),
-            depends_on=list(cell.depends_on),
-            agent_role=cell.agent_role,
-            inputs=list(cell.inputs),
-            outputs=list(cell.outputs),
-            reports_to=cell.reports_to,
-        )
-        validation = validate_workflow(
-            [revised_cell],
-            context_names=tuple(value for value in cell.inputs if value.isidentifier()),
-        )
-        if not validation.valid:
-            raise ProviderError(
-                "The localized cell revision failed its contract: "
-                + "; ".join(validation.errors)
-            )
+            return _clarification_from_payload(payload, cell)
         return CellRevision(
-            code=revised_cell.code,
+            code=_checked_revision_code(payload.get("code"), cell),
             summary=str(payload.get("summary") or "The localized agent proposed a revision for review."),
         )
 
@@ -978,8 +969,45 @@ def _parse_json_payload(raw: str) -> dict[str, Any]:
     return payload
 
 
-def _clarification_from_payload(payload: dict[str, Any]) -> CellClarification:
-    """Validate a model-proposed clarifying question; never invent one."""
+def _checked_revision_code(code: Any, cell: GeneratedCell) -> str:
+    """Return revised cell code that parses and keeps the cell's contract."""
+
+    if not isinstance(code, str) or not code.strip():
+        raise ProviderError("The localized cell agent returned no revised code")
+    try:
+        ast.parse(code, mode="exec")
+    except SyntaxError as error:
+        raise ProviderError(f"The localized cell agent returned invalid Python: {error.msg}") from error
+    revised_cell = GeneratedCell(
+        id=cell.id,
+        title=cell.title,
+        purpose=cell.purpose,
+        code=code.strip(),
+        depends_on=list(cell.depends_on),
+        agent_role=cell.agent_role,
+        inputs=list(cell.inputs),
+        outputs=list(cell.outputs),
+        reports_to=cell.reports_to,
+    )
+    validation = validate_workflow(
+        [revised_cell],
+        context_names=tuple(value for value in cell.inputs if value.isidentifier()),
+    )
+    if not validation.valid:
+        raise ProviderError(
+            "The localized cell revision failed its contract: "
+            + "; ".join(validation.errors)
+        )
+    return revised_cell.code
+
+
+def _clarification_from_payload(payload: dict[str, Any], cell: GeneratedCell) -> CellClarification:
+    """Validate a model-proposed clarifying question; never invent one.
+
+    A malformed question or label rejects the whole reply. Option code is
+    checked per option: bad code only disables that option's preview, because
+    the label is still a valid answer to send back to the agent.
+    """
 
     question = payload.get("question")
     if not isinstance(question, str) or not question.strip():
@@ -988,21 +1016,39 @@ def _clarification_from_payload(payload: dict[str, Any]) -> CellClarification:
     if not isinstance(raw_options, list):
         raise ProviderError("The localized cell agent's question had no options list")
     options: list[str] = []
+    option_code: list[str | None] = []
+    option_problems: list[str | None] = []
     for raw in raw_options:
-        if not isinstance(raw, str) or not raw.strip():
+        raw_label, raw_code = (raw.get("label"), raw.get("code")) if isinstance(raw, dict) else (raw, None)
+        if not isinstance(raw_label, str) or not raw_label.strip():
             raise ProviderError("The localized cell agent returned an empty answer option")
-        option = " ".join(raw.split())
+        option = " ".join(raw_label.split())
         if len(option) > CLARIFICATION_MAX_OPTION_LENGTH:
             raise ProviderError("The localized cell agent returned an answer option that is too long")
         if option.casefold() in (existing.casefold() for existing in options):
             raise ProviderError("The localized cell agent returned duplicate answer options")
         options.append(option)
+        if raw_code is None:
+            option_code.append(None)
+            option_problems.append("The agent wrote no code for this option.")
+            continue
+        try:
+            option_code.append(_checked_revision_code(raw_code, cell))
+            option_problems.append(None)
+        except ProviderError as error:
+            option_code.append(None)
+            option_problems.append(str(error))
     if not CLARIFICATION_MIN_OPTIONS <= len(options) <= CLARIFICATION_MAX_OPTIONS:
         raise ProviderError(
             f"The localized cell agent must offer {CLARIFICATION_MIN_OPTIONS} to "
             f"{CLARIFICATION_MAX_OPTIONS} answer options, not {len(options)}"
         )
-    return CellClarification(question=question.strip(), options=tuple(options))
+    return CellClarification(
+        question=question.strip(),
+        options=tuple(options),
+        option_code=tuple(option_code),
+        option_problems=tuple(option_problems),
+    )
 
 
 def _normalize_plan(raw_plan: Any) -> dict[str, Any]:
