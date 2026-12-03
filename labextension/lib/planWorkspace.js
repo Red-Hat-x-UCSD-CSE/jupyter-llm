@@ -1,7 +1,7 @@
 // High-level plan review: chat, dependency graph, and step inspector. It edits
 // only an in-memory draft. No notebook cell exists until the user approves.
 // After approval the same page is a read-only overview with each step's status.
-const STATUS_LABELS = {
+export const STATUS_LABELS = {
     missing: 'NOT CREATED',
     stale: 'NEEDS RUN',
     current: 'UP TO DATE'
@@ -384,7 +384,7 @@ export function createPlanWorkspace(host, call, callbacks) {
             steps = withDecisionAnswers(revision.steps, decisions);
             if (!steps.some(step => step.id === selectedId))
                 selectedId = ((_a = steps[0]) === null || _a === void 0 ? void 0 : _a.id) || null;
-            callbacks.onActivity('Global supervisor: plan revision applied.');
+            callbacks.onActivity('Plan revision applied.');
             finish('APPLIED');
             callbacks.onPlanChange(steps, `Chat revision: ${revision.summary}`.slice(0, 90), decisions);
         });
@@ -395,7 +395,7 @@ export function createPlanWorkspace(host, call, callbacks) {
             actions.append(applyDraft);
         }
         actions.append(button('aif-plan-secondary', 'DISCARD', () => {
-            callbacks.onActivity('Global supervisor: plan revision discarded.');
+            callbacks.onActivity('Plan revision discarded.');
             finish('DISCARDED · PLAN UNCHANGED');
         }));
         card.append(actions);

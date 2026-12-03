@@ -56,6 +56,7 @@ export type PlanOverview = {
     onGoToCell: (stepId: string) => void;
     onCreateNext: () => void;
 };
+export declare const STATUS_LABELS: Record<StepStatus, string>;
 type KernelCall = (entryPoint: string, request: unknown, purpose: string, timeoutMs: number) => Promise<any>;
 export declare function createPlanWorkspace(host: HTMLElement, call: KernelCall, callbacks: {
     onApprove: (steps: PlanStep[], mode: PlanMode, decisionPoint: DecisionPoint) => void;

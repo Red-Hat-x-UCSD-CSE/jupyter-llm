@@ -43,7 +43,7 @@ export function createVersionManager(deps) {
     const heading = el('div', 'aif-plan-heading');
     heading.append(el('span', 'aif-plan-kicker', 'VERSION TREE'), el('strong', 'aif-plan-title', 'Plan and generated cells'));
     header.append(heading, close);
-    const note = el('p', 'aif-version-note', 'Saves plans and generated cell code. Rerun cells after switching to rebuild variables and outputs.');
+    const note = el('p', 'aif-version-note', 'A version is saved when you decide something: approve or revise a plan, apply a revision, choose a review outcome, add or switch a step\'s approach, or click Save version. Running cells does not save one. After switching, rerun cells to rebuild variables and outputs.');
     const statusLine = el('div', 'aif-version-status');
     statusLine.setAttribute('role', 'status');
     statusLine.hidden = true;
@@ -61,6 +61,23 @@ export function createVersionManager(deps) {
     let unusable = false;
     let queue = Promise.resolve();
     let syncTimer;
+    // While a new plan is drafted, the old plan's cells are still on screen but
+    // belong to earlier checkpoints, so snapshots leave them out.
+    let draftingPlan = false;
+    let state = { alternatives: {}, choices: {}, warnings: {}, warningSources: {} };
+    const listeners = [];
+    // Every history response carries the tree and the step alternatives.
+    const absorb = (result) => {
+        tree = result.tree;
+        rows = result.rows;
+        state = {
+            alternatives: result.alternatives || {},
+            choices: result.choices || {},
+            warnings: result.warnings || {},
+            warningSources: result.warning_sources || {}
+        };
+        listeners.forEach(listener => listener());
+    };
     let saveTimer;
     let saving = false;
     const toggles = [];
@@ -88,7 +105,7 @@ export function createVersionManager(deps) {
     };
     const snapshot = () => ({
         plan: deps.getPlan(),
-        cells: managedCells().map(({ cell, key, aif }) => ({
+        cells: draftingPlan ? [] : managedCells().map(({ cell, key, aif }) => ({
             key,
             title: String(aif.title || key),
             code: String(cell.getSource()),
@@ -128,8 +145,7 @@ export function createVersionManager(deps) {
         if (unusable)
             throw new Error('The saved version history could not be read, so it was left unchanged');
         const result = await call({ ...request, tree });
-        tree = result.tree;
-        rows = result.rows;
+        absorb(result);
         if (save)
             persist();
         refreshToggles();
@@ -160,11 +176,17 @@ export function createVersionManager(deps) {
                 var _a;
                 (_a = managedCells().find(candidate => candidate.key === change.key)) === null || _a === void 0 ? void 0 : _a.cell.setMetadata('aif', change.aif);
             });
+            // A cell inserted in this transaction is not yet visible to managedCells(),
+            // so positions are counted here; re-reading them reversed the insert order.
+            const existing = managedCells();
+            let index = existing.length ? existing[existing.length - 1].index + 1 : model.cells.length;
             checkout.insert.forEach(cell => {
-                const existing = managedCells();
-                const index = existing.length ? existing[existing.length - 1].index + 1 : model.cells.length;
                 model.insertCell(index, { cell_type: 'code', source: cell.code, metadata: { aif: cell.aif }, outputs: [], execution_count: null });
+                index += 1;
             });
+        });
+        // Reorder in a second transaction, once the inserted cells can be found.
+        model.transact(() => {
             const slots = managedCells().map(item => item.index);
             checkout.order.forEach((key, position) => {
                 const from = find(key);
@@ -183,6 +205,40 @@ export function createVersionManager(deps) {
             return;
         await operate({ operation: 'commit', snapshot: current, label, kind });
     };
+    const amend = () => enqueue(async () => {
+        try {
+            const current = snapshot();
+            if (!tree && !current.plan.steps.length && !current.cells.length)
+                return;
+            await operate({ operation: 'amend', snapshot: current });
+        }
+        catch (error) {
+            onActivity(`Checkpoint not updated: ${error instanceof Error ? error.message : 'unknown error'}`);
+        }
+    });
+    // Resolves to null on success, or the reason it failed.
+    const alternativeOperation = (request, failure) => enqueue(async () => {
+        try {
+            deps.beforeCheckout();
+            const result = await call({ ...request, tree, snapshot: snapshot(), current_cells: currentCells() });
+            applyCheckout(result.checkout);
+            absorb(result);
+            selectedId = result.version_id;
+            persist();
+            refreshToggles();
+            deps.onCheckedOut(result.version);
+            if (!node.hidden) {
+                renderList();
+                await renderDetail();
+            }
+            return null;
+        }
+        catch (error) {
+            const reason = error instanceof Error ? error.message : 'unknown error';
+            onActivity(`${failure}: ${reason}`);
+            return reason;
+        }
+    });
     const commit = (label, kind) => enqueue(async () => {
         try {
             await commitNow(label, kind);
@@ -191,30 +247,22 @@ export function createVersionManager(deps) {
             onActivity(`Version not saved: ${error instanceof Error ? error.message : 'unknown error'}`);
         }
     });
-    const checkout = (operation, versionId) => enqueue(async () => {
+    const currentCells = () => managedCells().map(({ cell, key, aif }) => ({ key, code: String(cell.getSource()), aif }));
+    const checkout = (versionId) => enqueue(async () => {
         var _a;
         try {
             deps.beforeCheckout();
-            // Save edits first so leaving this version cannot lose them.
-            await commitNow('Saved edits before switching', 'edit');
-            const result = await call({
-                operation,
-                tree,
-                version_id: versionId,
-                current_cells: managedCells().map(({ cell, key, aif }) => ({ key, code: String(cell.getSource()), aif }))
-            });
+            // Unsaved hand edits become one checkpoint before leaving, so nothing is lost.
+            const result = await call({ operation: 'switch', tree, version_id: versionId, snapshot: snapshot(), current_cells: currentCells() });
             applyCheckout(result.checkout);
-            tree = result.tree;
-            rows = result.rows;
+            absorb(result);
             persist();
             selectedId = result.version_id;
             refreshToggles();
             deps.onCheckedOut(result.version);
-            const message = operation === 'restore' && !result.created
-                ? `${versionId} already matches the current version, so nothing changed.`
-                : operation === 'restore'
-                    ? `Restored ${versionId} as new version ${result.version.id}. Rerun cells to rebuild results.`
-                    : `Now on ${result.version.id}. Rerun cells to rebuild results.`;
+            const saved = result.created ? 'Saved your edits as a version. ' : '';
+            const left = result.left_edits ? ` Edits you made here earlier are saved in ${result.left_edits}; switch there to get them back.` : '';
+            const message = `${saved}Now on ${result.version.id}.${left} Rerun cells to rebuild results.`;
             onActivity(`Version tree: ${message}`);
             setStatus(message);
             renderList();
@@ -273,27 +321,31 @@ export function createVersionManager(deps) {
         const isActive = tree.active_id === version.id;
         const actions = el('div', 'aif-plan-actions');
         const comparison = el('div', 'aif-version-comparison');
-        const switchTo = button('aif-plan-apply', isActive ? 'CURRENT VERSION' : 'SWITCH HERE', () => void checkout('switch', version.id));
-        const restore = button('aif-plan-secondary', 'RESTORE AS NEW', () => void checkout('restore', version.id));
+        const switchTo = button('aif-plan-apply', isActive ? 'CURRENT VERSION' : 'SWITCH HERE', () => void checkout(version.id));
         const compare = button('aif-plan-secondary', 'COMPARE WITH CURRENT', () => void compareWithCurrent(version.id, comparison));
         const current = tree.versions[tree.active_id];
         const sameAsCurrent = !isActive && version.content_hash === current.content_hash;
         const missingCells = !version.cells.length || !current.cells.length;
         switchTo.disabled = isActive;
-        restore.disabled = isActive || sameAsCurrent;
         compare.disabled = isActive || sameAsCurrent || missingCells;
-        actions.append(switchTo, restore, compare);
+        actions.append(switchTo, compare);
         detail.append(el('strong', 'aif-version-detail-title', `${version.id} · ${version.label}`), actions);
         // A disabled action always says why.
         const reason = isActive
-            ? 'This is the current version. Select another version to restore or compare it.'
+            ? 'This is the current version. Select another version to switch to or compare it.'
             : sameAsCurrent
-                ? `This version has the same plan and code as current ${current.id}, so there is nothing to restore or compare.`
+                ? `This version has the same plan and code as current ${current.id}, so there is nothing to compare.`
                 : missingCells
                     ? 'Comparison needs generated cells in both this version and the current version.'
                     : '';
         if (reason)
             detail.append(el('p', 'aif-version-action-note', reason));
+        // Unsaved edits left on this version were saved as a child; point to it.
+        const leftEdits = Object.values(tree.versions)
+            .filter(item => item.parent_id === version.id && item.kind === 'edit')
+            .sort((a, b) => b.number - a.number)[0];
+        if (leftEdits)
+            detail.append(el('p', 'aif-version-action-note', `You left edits here. They are saved in ${leftEdits.id} (${leftEdits.label}).`));
         if (version.plan.steps.length) {
             const steps = el('ol', 'aif-version-steps');
             version.plan.steps.forEach(step => steps.append(el('li', '', step.title)));
@@ -324,13 +376,15 @@ export function createVersionManager(deps) {
             void renderDetail();
         }
         refreshToggles();
+        // Lets the notebook hide or restore the sequence panel behind this page.
+        listeners.forEach(listener => listener());
     }
     const onExecuted = (_sender, args) => {
         if (args.notebook !== panel.content || !tree)
             return;
         window.clearTimeout(syncTimer);
-        // Run All fires once per cell; save one version after the run settles.
-        syncTimer = window.setTimeout(() => void commit('Edited generated cells', 'edit'), 600);
+        // Running is not a decision: refresh outputs in the current checkpoint.
+        syncTimer = window.setTimeout(() => void amend(), 600);
     };
     NotebookActions.executed.connect(onExecuted);
     panel.disposed.connect(() => {
@@ -349,6 +403,7 @@ export function createVersionManager(deps) {
             if (!node.hidden)
                 setOpen(false);
         },
+        isOpen: () => !node.hidden,
         location: () => {
             var _a;
             const active = (_a = tree === null || tree === void 0 ? void 0 : tree.versions) === null || _a === void 0 ? void 0 : _a[tree.active_id];
@@ -361,9 +416,13 @@ export function createVersionManager(deps) {
                 return null;
             try {
                 const result = await call({ operation: 'load', tree: stored });
-                tree = result.tree;
-                rows = result.rows;
+                absorb(result);
                 refreshToggles();
+                if (result.discarded_old_history) {
+                    persist();
+                    onActivity('Older version history used a previous format and was cleared.');
+                    return null;
+                }
                 return tree.versions[tree.active_id];
             }
             catch (error) {
@@ -380,22 +439,21 @@ export function createVersionManager(deps) {
         }),
         continueBranch: (base, after, label, results) => enqueue(async () => {
             try {
-                await operate({ operation: 'commit', snapshot: base, label: 'Before revision', kind: 'edit' });
+                // Pending hand edits ride into this one checkpoint with the revision.
                 await operate({ operation: 'commit', snapshot: after, label, kind: 'cell', results });
             }
             catch (error) {
                 onActivity(`Revision applied, but its version was not saved: ${error instanceof Error ? error.message : 'unknown error'}`);
             }
         }),
-        createBranch: (base, candidate, label, results) => enqueue(async () => {
+        createBranch: (base, candidate, label, results, asAlternatives = true) => enqueue(async () => {
             try {
                 const result = await call({
-                    operation: 'review', tree, base, candidate, chosen: 'revision', label, results,
+                    operation: 'review', tree, base, candidate, chosen: 'revision', label, results, alternatives: asAlternatives,
                     current_cells: base.cells.map(cell => ({ key: cell.key, code: cell.code, aif: cell.aif }))
                 });
                 applyCheckout(result.checkout);
-                tree = result.tree;
-                rows = result.rows;
+                absorb(result);
                 selectedId = result.version_id;
                 persist();
                 refreshToggles();
@@ -413,14 +471,13 @@ export function createVersionManager(deps) {
         }),
         applyOnBranch: (base, candidate, label) => enqueue(async () => {
             try {
-                await operate({ operation: 'commit', snapshot: base, label: 'Before plan revision', kind: 'edit' });
+                // The candidate is built from base, so pending edits are already in it.
                 const result = await call({
                     operation: 'commit', tree, snapshot: candidate, label, kind: 'plan',
                     current_cells: base.cells.map(cell => ({ key: cell.key, code: cell.code, aif: cell.aif }))
                 });
                 applyCheckout(result.checkout);
-                tree = result.tree;
-                rows = result.rows;
+                absorb(result);
                 selectedId = result.version_id;
                 persist();
                 refreshToggles();
@@ -436,6 +493,47 @@ export function createVersionManager(deps) {
                 return false;
             }
         }),
+        amend,
+        startPlan: label => enqueue(async () => {
+            draftingPlan = true;
+            try {
+                await operate({ operation: 'commit', snapshot: snapshot(), label, kind: 'plan', new_plan: true });
+            }
+            catch (error) {
+                onActivity(`Version not saved: ${error instanceof Error ? error.message : 'unknown error'}`);
+            }
+        }),
+        endDraft: () => {
+            draftingPlan = false;
+        },
+        addAlternative: (stepId, code, label, source) => alternativeOperation({ operation: 'add_alternative', step_id: stepId, code, label, source }, 'Alternative not added'),
+        chooseAlternative: (stepId, letter) => alternativeOperation({ operation: 'choose_alternative', step_id: stepId, letter }, 'Alternative not chosen'),
+        removeAlternative: (stepId, letter) => enqueue(async () => {
+            try {
+                // Removing changes the list only; it does not touch the notebook or add a version.
+                await operate({ operation: 'remove_alternative', step_id: stepId, letter });
+                return null;
+            }
+            catch (error) {
+                const reason = error instanceof Error ? error.message : 'unknown error';
+                onActivity(`Approach not removed: ${reason}`);
+                return reason;
+            }
+        }),
+        saveCheckpoint: () => enqueue(async () => {
+            try {
+                const result = await operate({ operation: 'commit', snapshot: snapshot(), label: 'Saved by you', kind: 'save' });
+                return Boolean(result.created);
+            }
+            catch (error) {
+                onActivity(`Version not saved: ${error instanceof Error ? error.message : 'unknown error'}`);
+                return false;
+            }
+        }),
+        stepState: () => state,
+        onChanged: listener => {
+            listeners.push(listener);
+        },
         recordReview: (base, candidate, chosen, label, results) => enqueue(async () => {
             try {
                 await operate({ operation: 'review', base, candidate, chosen, label, results });

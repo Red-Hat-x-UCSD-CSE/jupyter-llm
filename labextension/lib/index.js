@@ -4,6 +4,8 @@ import { createImpactWorkspace } from './impactWorkspace';
 import { computeStepStatuses } from './planStatus';
 import { createPlanWorkspace } from './planWorkspace';
 import { createVersionManager } from './versioning';
+import { createPlanPanel } from './planPanel';
+import { linkCellsToSteps } from './cellLink';
 import '../style/index.css';
 const PLUGIN_ID = 'jupyter-ai-first:global-prompt';
 const EXPERIMENT_NOTEBOOK = 'ai_first_blank.ipynb';
@@ -213,7 +215,8 @@ async function refineCellWithNotebookKernel(panel, request, spec, currentCode, p
         `cell = GeneratedCell(**json.loads(${JSON.stringify(JSON.stringify(cellPayload))}))`,
         `clarification = json.loads(${JSON.stringify(JSON.stringify(clarification !== null && clarification !== void 0 ? clarification : null))}) or {}`,
         `result = build_provider().refine_cell(request=${JSON.stringify(request)}, cell=cell, current_code=${JSON.stringify(currentCode)}, prior_cell_ids=${JSON.stringify(priorCellIds)}, clarification_question=clarification.get("question"), clarification_answer=clarification.get("answer"))`,
-        'print(json.dumps(refinement_payload(result)))'
+        // globals() is the notebook's namespace: names earlier cells defined.
+        'print(json.dumps(refinement_payload(result, globals())))'
     ].join('\n');
     let output = '';
     let kernelError = '';
@@ -668,12 +671,12 @@ function buildBranchComparison(panel, branches, names, onActivity, onChoose, onR
         run.disabled = true;
         run.textContent = 'RUNNING…';
         runStatus.textContent = 'The branch kernels are executing independently…';
-        onActivity('Global supervisor → branch kernels: side-by-side run requested.');
+        onActivity('High-level planner → branch kernels: side-by-side run requested.');
         try {
             comparison = await callPlannerReview(panel, 'compare_branches_in_notebook', { branches, names }, 'branch comparison', 120000);
             const finished = comparison.runs.filter(item => item.status === 'ok').length;
             runStatus.textContent = `${finished} of ${comparison.runs.length} branches finished.`;
-            onActivity(`Global supervisor ← branch kernels: ${runStatus.textContent}`);
+            onActivity(`High-level planner ← branch kernels: ${runStatus.textContent}`);
             renderResults();
             const [left, right] = selected();
             onResults === null || onResults === void 0 ? void 0 : onResults(comparison.comparisons[`${left.id}|${right.id}`] || []);
@@ -787,7 +790,7 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
             response.hidden = false;
             response.textContent = 'This cell changed after the revision was proposed, so the revision was not applied. Refine again to get a new one.';
             state.textContent = 'READY';
-            onActivity(`${spec.agent_role} → Global supervisor: stale revision dropped for ${spec.title}`);
+            onActivity(`${spec.agent_role} → High-level planner: stale revision dropped for ${spec.title}`);
         };
         const commitRevision = (code) => {
             codeModel.sharedModel.setSource(code);
@@ -796,7 +799,7 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
             response.textContent = 'Revision applied to this native Jupyter cell. Run it and any affected later cells to verify the result.';
             revision.hidden = true;
             state.textContent = 'APPLIED';
-            onActivity(`${spec.agent_role} → Global supervisor: approved revision applied to ${spec.title}`);
+            onActivity(`${spec.agent_role} → High-level planner: approved revision applied to ${spec.title}`);
             pendingRevision = null;
         };
         // An answer never edits code. This turns it into a normal reviewed revision,
@@ -815,19 +818,19 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
             response.textContent = `${spec.agent_role} is thinking…`;
             lastAnswer = null;
             reviseFromAnswer.hidden = true;
-            onActivity(`Global supervisor ↔ ${spec.agent_role}: ${text}`);
+            onActivity(`High-level planner ↔ ${spec.agent_role}: ${text}`);
             try {
                 const answer = await respondWithNotebookKernel(panel, spec, text);
                 response.textContent = answer;
                 lastAnswer = { question: text, answer };
                 reviseFromAnswer.hidden = false;
                 state.textContent = 'REPORTED';
-                onActivity(`${spec.agent_role} → Global supervisor: report received from ${spec.title}`);
+                onActivity(`${spec.agent_role} → High-level planner: report received from ${spec.title}`);
             }
             catch (error) {
                 response.textContent = `Cell agent unavailable. No answer returned${error instanceof Error ? `: ${error.message}` : '.'}`;
                 state.textContent = 'UNAVAILABLE';
-                onActivity(`${spec.agent_role} → Global supervisor: no response was returned for ${spec.title}`);
+                onActivity(`${spec.agent_role} → High-level planner: no response was returned for ${spec.title}`);
             }
             finally {
                 ask.disabled = false;
@@ -856,8 +859,8 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
             leavePlannerReview();
             clarify.hide();
             onActivity(answered
-                ? `Global supervisor ↔ ${spec.agent_role}: user answered "${answered.answer}" for ${spec.title}`
-                : `Global supervisor ↔ ${spec.agent_role}: review requested for ${spec.title}`);
+                ? `High-level planner ↔ ${spec.agent_role}: user answered "${answered.answer}" for ${spec.title}`
+                : `High-level planner ↔ ${spec.agent_role}: review requested for ${spec.title}`);
             try {
                 const result = await refineCellWithNotebookKernel(panel, text, spec, currentCode, priorCellIds, answered && { question: answered.question, answer: answered.answer });
                 if (result.kind === 'clarification') {
@@ -865,7 +868,7 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
                     clarify.show(result.question, result.options, answer => void refineCell({ request: text, question: result.question, answer }));
                     response.textContent = 'The agent needs one decision before revising. The native cell is unchanged.';
                     state.textContent = 'QUESTION';
-                    onActivity(`${spec.agent_role} → Global supervisor: clarifying question asked in ${spec.title}`);
+                    onActivity(`${spec.agent_role} → High-level planner: clarifying question asked in ${spec.title}`);
                     return;
                 }
                 // Fail closed: if reassessment errors, the catch below shows no APPLY.
@@ -879,13 +882,13 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
                     ? 'This revision can change later cells. Review the dependencies in the planner, then continue on this branch or make a new one. The native cell is unchanged until you choose.'
                     : 'Revision proposed. Review the code below; the native cell is unchanged until you apply it.';
                 state.textContent = 'REVIEW';
-                onActivity(`${spec.agent_role} → Global supervisor: revision ready for ${review.requires_review ? 'planner reassessment' : 'approval'} in ${spec.title}`);
+                onActivity(`${spec.agent_role} → High-level planner: revision ready for ${review.requires_review ? 'planner reassessment' : 'approval'} in ${spec.title}`);
             }
             catch (error) {
                 pendingRevision = null;
                 response.textContent = `Cell revision unavailable. The current cell is unchanged${error instanceof Error ? `: ${error.message}` : '.'}`;
                 state.textContent = 'UNAVAILABLE';
-                onActivity(`${spec.agent_role} → Global supervisor: revision was not returned for ${spec.title}`);
+                onActivity(`${spec.agent_role} → High-level planner: revision was not returned for ${spec.title}`);
             }
             finally {
                 ask.disabled = false;
@@ -919,7 +922,7 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
                 applyRevision.hidden = true;
                 state.textContent = 'IN PLANNER';
                 response.textContent = 'The planner is reviewing this revision. The native cell is unchanged until you choose a branch there.';
-                onActivity(`${spec.agent_role} → Global supervisor: downstream impact sent for reassessment from ${spec.title}`);
+                onActivity(`${spec.agent_role} → High-level planner: downstream impact sent for reassessment from ${spec.title}`);
                 closePlannerReview = onPlannerReview({
                     title: spec.title,
                     cellId: spec.id,
@@ -943,14 +946,14 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
                             revision.hidden = true;
                             response.textContent = 'Creating a new branch in the planner. Run the cells to verify its results.';
                             state.textContent = 'BRANCHED';
-                            onActivity(`Global supervisor → ${spec.agent_role}: new branch requested from ${spec.title}`);
+                            onActivity(`High-level planner → ${spec.agent_role}: new branch requested from ${spec.title}`);
                         }
                         else {
                             pendingRevision = null;
                             revision.hidden = true;
                             response.textContent = 'The planner kept the current cell. The revision was discarded.';
                             state.textContent = 'READY';
-                            onActivity(`Global supervisor → ${spec.agent_role}: current cell kept for ${spec.title}`);
+                            onActivity(`High-level planner → ${spec.agent_role}: current cell kept for ${spec.title}`);
                         }
                         return true;
                     },
@@ -979,7 +982,7 @@ function decorateNotebookCells(panel, specs, onActivity, onPlannerReview, onRevi
             response.hidden = false;
             response.textContent = 'Revision discarded. The current cell remains unchanged.';
             state.textContent = 'READY';
-            onActivity(`${spec.agent_role} → Global supervisor: proposed revision discarded for ${spec.title}`);
+            onActivity(`${spec.agent_role} → High-level planner: proposed revision discarded for ${spec.title}`);
         });
         reviseFromAnswer.addEventListener('click', () => {
             if (!lastAnswer)
@@ -1053,10 +1056,14 @@ function createPrompt(panel, hostNode) {
     var _a;
     const shell = html('section', 'aif-global-prompt');
     shell.setAttribute('aria-label', 'AI-first notebook global prompt');
+    // The prompt lives inside the notebook's node. The notebook's keydown handler
+    // (_ensureFocus) moves focus to the active cell on every key press, so the
+    // prompt could not be typed into once cells existed. Keep these events here.
+    ['keydown', 'mousedown', 'focusin'].forEach(type => shell.addEventListener(type, event => event.stopPropagation()));
     const topbar = html('div', 'aif-topbar');
     const status = html('span', 'aif-kernel-status');
     status.append(html('span', 'aif-status-dot'), html('span', 'aif-status-text', 'Idle'));
-    topbar.append(html('strong', 'aif-brand', 'Jupyter'), html('span', 'aif-notebook-name', (panel === null || panel === void 0 ? void 0 : panel.context.path.split('/').pop()) || EXPERIMENT_NOTEBOOK), html('span', 'aif-supervisor', 'Global supervisor'), status);
+    topbar.append(html('strong', 'aif-brand', 'Jupyter'), html('span', 'aif-notebook-name', (panel === null || panel === void 0 ? void 0 : panel.context.path.split('/').pop()) || EXPERIMENT_NOTEBOOK), html('span', 'aif-supervisor', 'High-level planner'), status);
     const content = html('div', 'aif-prompt-content');
     const stateLabel = html('div', 'aif-state-label', '01 · Global prompt');
     const input = document.createElement('input');
@@ -1170,7 +1177,7 @@ function createPrompt(panel, hostNode) {
                 const base = versions.snapshot();
                 const applied = handoff.finalize('revision');
                 close();
-                setActivity(applied ? 'Global supervisor: revision applied on the current branch. Use the Run button in the navigation bar to update affected cells.' : `Global supervisor: ${changedDuringReview}`);
+                setActivity(applied ? 'Revision applied on the current branch. Use the Run button in the navigation bar to update affected cells.' : `${changedDuringReview}`);
                 if (applied)
                     void versions.continueBranch(base, versions.snapshot(), label, toVersionResults(rows));
             },
@@ -1180,7 +1187,7 @@ function createPrompt(panel, hostNode) {
                 const candidate = versions.withCellCodes(base, { [handoff.cellId]: review.candidate_code });
                 const applied = handoff.finalize('keep');
                 close();
-                setActivity(applied ? `Global supervisor: kept ${handoff.title}; the revision is saved as an alternative.` : `Global supervisor: ${changedDuringReview}`);
+                setActivity(applied ? `Kept ${handoff.title}; the revision is saved as another approach for this step.` : `${changedDuringReview}`);
                 if (applied)
                     void versions.recordReview(base, candidate, 'keep', label, toVersionResults(rows));
             },
@@ -1193,13 +1200,13 @@ function createPrompt(panel, hostNode) {
                 const candidate = versions.withCellCodes(base, { ...updates, [handoff.cellId]: review.candidate_code });
                 if (!handoff.finalize('branch')) {
                     close();
-                    setActivity(`Global supervisor: ${changedDuringReview}`);
+                    setActivity(`${changedDuringReview}`);
                     return null;
                 }
                 close();
                 const count = Object.keys(updates).length;
                 const created = await versions.createBranch(base, candidate, `${label}${count ? ` + ${count} downstream update${count === 1 ? '' : 's'}` : ''}`, toVersionResults(rows));
-                setActivity(created ? 'Global supervisor: new branch created. Use the Run button in the navigation bar to verify it.' : 'The new branch was not created, and the notebook cells were left unchanged.');
+                setActivity(created ? 'New branch created. Use the Run button in the navigation bar to verify it.' : 'The new branch was not created, and the notebook cells were left unchanged.');
                 return null;
             }
         });
@@ -1344,11 +1351,11 @@ function createPrompt(panel, hostNode) {
             return;
         }
         setStage('thinking');
-        setActivity(`Global supervisor → ${cell.agent_role || 'notebook specialist'}: assigning the next cell.`);
+        setActivity(`High-level planner → ${cell.agent_role || 'notebook specialist'}: assigning the next cell.`);
         await new Promise(resolve => window.setTimeout(resolve, 700));
         let generatedCell;
         try {
-            setActivity(`${cell.agent_role || 'Notebook specialist'} → Global supervisor: generating cell ${activeCellIndex + 1}.`);
+            setActivity(`${cell.agent_role || 'Notebook specialist'} → High-level planner: generating cell ${activeCellIndex + 1}.`);
             generatedCell = await generateCellWithNotebookKernel(panel, pendingRequest, cell, proposedWorkflow.slice(0, activeCellIndex).map(previous => previous.id));
         }
         catch (error) {
@@ -1361,7 +1368,7 @@ function createPrompt(panel, hostNode) {
         activeAgentSpecs = [...activeAgentSpecs, spec];
         activeCellIndex += 1;
         renderAcknowledgements([
-            { label: 'Global supervisor', status: 'RECEIVED' },
+            { label: 'High-level planner', status: 'RECEIVED' },
             { label: 'Notebook controller', status: 'ROUTED' },
             ...proposedWorkflow.map((candidate, index) => ({
                 label: candidate.agent_role || 'Notebook specialist',
@@ -1372,8 +1379,8 @@ function createPrompt(panel, hostNode) {
         renderWorkflow();
         setStage('workflow');
         setActivity(activeCellIndex >= proposedWorkflow.length
-            ? `${spec.agent_role} → Global supervisor: ${spec.title} is ready. Review or run the cell before comparing experiments.`
-            : `${spec.agent_role} → Global supervisor: ${spec.title} is ready. Review or run it, then create the next cell when ready.`);
+            ? `${spec.agent_role} → High-level planner: ${spec.title} is ready. Review or run the cell before comparing experiments.`
+            : `${spec.agent_role} → High-level planner: ${spec.title} is ready. Review or run it, then create the next cell when ready.`);
         planTitle.textContent = activeCellIndex < proposedWorkflow.length
             ? `Next cell: ${proposedWorkflow[activeCellIndex].title}`
             : 'Sequential workflow ready for review';
@@ -1385,8 +1392,9 @@ function createPrompt(panel, hostNode) {
             planSteps.append(html('li', '', 'The proposed sequential cells are now present one at a time.'), html('li', '', 'Run, edit, or ask a cell companion about each cell before continuing.'), html('li', '', comparisonRequested ? 'The explicit experiment decision point is now available.' : 'No experiment branches were created.'));
         }
         revealNativeNotebook(activeAgentSpecs);
+        // Creating a planned cell is not a decision; it joins the current checkpoint.
         if (!creatingFullPlan)
-            void versions.commit(`Created cell: ${spec.title}`, 'cells');
+            void versions.amend();
     };
     const refreshPlanCard = () => {
         const next = proposedWorkflow[activeCellIndex];
@@ -1437,8 +1445,8 @@ function createPrompt(panel, hostNode) {
         revealNativeNotebook(activeAgentSpecs);
     };
     const materializeApprovedPlan = async (steps, mode, decisionPoint) => {
-        // Starting a plan replaces generated cells, so save them to history first.
-        await versions.commit('Saved before approving plan', 'edit');
+        // The old plan's cells were saved before drafting; from here cells belong to this plan.
+        versions.endDraft();
         proposedWorkflow = steps;
         activePlan = { ...activePlan, steps, decision_point: decisionPoint };
         proposedDecisionPoint = decisionPoint;
@@ -1449,11 +1457,11 @@ function createPrompt(panel, hostNode) {
         activeCellIndex = 0;
         activeAgentSpecs = [];
         renderAcknowledgements([
-            { label: 'Global supervisor', status: 'RECEIVED' },
+            { label: 'High-level planner', status: 'RECEIVED' },
             { label: 'Notebook controller', status: 'ROUTED' },
             ...steps.map(step => ({ label: step.agent_role || 'Notebook specialist', status: 'QUEUED' }))
         ]);
-        setActivity(`Global supervisor → notebook: plan approved in ${mode === 'full' ? 'full plan' : 'next step'} mode.`);
+        setActivity(`High-level planner → notebook: plan approved in ${mode === 'full' ? 'full plan' : 'next step'} mode.`);
         creatingFullPlan = mode === 'full';
         try {
             await materializeNextCell();
@@ -1469,7 +1477,7 @@ function createPrompt(panel, hostNode) {
             creatingFullPlan = false;
         }
         if (mode === 'full' && activeCellIndex > 0) {
-            await versions.commit(`Created ${activeCellIndex} planned cell${activeCellIndex === 1 ? '' : 's'}`, 'cells');
+            await versions.amend();
         }
     };
     let navTimer;
@@ -1529,12 +1537,12 @@ function createPrompt(panel, hostNode) {
             const candidate = { plan: { ...activePlan, steps, decisions: activePlan.decisions }, cells };
             const label = `Plan revision: ${revision.summary}`.slice(0, 90);
             const applied = newBranch
-                ? await versions.createBranch(base, candidate, label, [])
+                ? await versions.createBranch(base, candidate, label, [], false)
                 : await versions.applyOnBranch(base, candidate, label);
             if (!applied)
                 return 'The new version could not be saved.';
             const note = `Plan updated${newBranch ? ' on a new branch' : ''}. ${written.size ? 'Use the Run button above to rebuild the results.' : 'No cell code changed.'}`;
-            setActivity(`Global supervisor: ${note}`);
+            setActivity(`${note}`);
             if (activeCellIndex > 0)
                 planWorkspace.showOverview(activePlan.request, activePlan.title, activePlan.steps, overviewView(), toolbarHeight(), note);
             syncNav();
@@ -1548,7 +1556,7 @@ function createPrompt(panel, hostNode) {
         onApprove: (steps, mode, decisionPoint) => void materializeApprovedPlan(steps, mode, decisionPoint),
         onCancel: () => {
             setStage(activeCellIndex > 0 ? 'workflow' : 'conversation');
-            setActivity(activeCellIndex > 0 ? 'Global supervisor: back in the notebook. Open Plan any time.' : 'Global supervisor: plan saved. No cells were created. Open Plan to continue.');
+            setActivity(activeCellIndex > 0 ? 'Back in the notebook. Open the high-level planner any time.' : 'Plan saved. No cells were created. Open the high-level planner to continue.');
         },
         onActivity: setActivity,
         onApplyApproved: applyApprovedRevision,
@@ -1604,28 +1612,161 @@ function createPrompt(panel, hostNode) {
             }
         });
     };
-    const planTab = html('button', 'aif-nav-tab', 'Plan');
+    // Docked plan panel and cell headers link each generated cell to its step.
+    const codeForStep = (stepId) => { var _a, _b; return (_b = (_a = versions.snapshot().cells.find(cell => cell.key === stepId)) === null || _a === void 0 ? void 0 : _a.code) !== null && _b !== void 0 ? _b : null; };
+    const cellWidgetForStep = (stepId) => nbPanel.content.widgets.find(widget => {
+        const aif = widget.model.getMetadata('aif');
+        return widget.model.type === 'code' && (aif === null || aif === void 0 ? void 0 : aif.id) === stepId && !aif.branch;
+    });
+    // Runs the changed step and every planned step after it, in plan order.
+    const rerunFrom = async (stepId) => {
+        const start = activePlan.steps.findIndex(step => step.id === stepId);
+        const targets = activePlan.steps.slice(Math.max(start, 0)).map(step => cellWidgetForStep(step.id)).filter(Boolean);
+        if (!targets.length || runningCells)
+            return;
+        runningCells = true;
+        syncNav();
+        try {
+            const finished = await NotebookActions.runCells(nbPanel.content, targets, nbPanel.sessionContext);
+            setActivity(finished ? `Reran ${targets.length} cell${targets.length === 1 ? '' : 's'} from the changed step. Check their outputs.` : 'A cell failed, so the cells after it were not run. Use CHECK DOWNSTREAM to get suggested fixes.');
+        }
+        catch (error) {
+            setActivity(`Cells could not be run: ${error instanceof Error ? error.message : 'unknown error'}`);
+        }
+        finally {
+            runningCells = false;
+            syncNav();
+        }
+    };
+    // Opens the downstream review for an upstream alternative switch: "before" is
+    // the code the downstream step was written for, "after" is the code in use now.
+    const checkDownstream = async (_stepId, source) => {
+        var _a, _b;
+        const upstream = activePlan.steps.find(step => step.id === source.upstream);
+        const builtCode = (_b = (_a = versions.stepState().alternatives[source.upstream]) === null || _a === void 0 ? void 0 : _a.items[source.built]) === null || _b === void 0 ? void 0 : _b.code;
+        const currentCode = codeForStep(source.upstream);
+        const widget = cellWidgetForStep(source.upstream);
+        if (!upstream || builtCode === undefined || currentCode === null || !widget) {
+            setActivity(`The downstream review needs ${source.built}'s code, which is no longer available.`);
+            return;
+        }
+        const spec = activeAgentSpecs.find(item => item.id === source.upstream) || cellAgentSpec(upstream, source.upstream);
+        const summary = `${upstream.title} switched from ${source.built} to ${source.now}`;
+        setActivity(`${summary}. Checking which later cells this affects…`);
+        try {
+            const review = await assessRevisionWithNotebookKernel(panel, spec, builtCode, { code: currentCode, summary }, downstreamCellsAfter(panel, widget.model), true);
+            if (!review.requires_review) {
+                setActivity(`No later cell reads what changed in ${upstream.title}. Rerun to confirm the outputs.`);
+                return;
+            }
+            openPlannerReview({
+                title: upstream.title,
+                cellId: source.upstream,
+                request: summary,
+                review,
+                // The switch already happened: continuing keeps it; keeping goes back.
+                finalize: choice => {
+                    if (choice === 'keep')
+                        void versions.chooseAlternative(source.upstream, source.built);
+                    return true;
+                },
+                onCancelled: () => undefined
+            });
+        }
+        catch (error) {
+            setActivity(`Downstream review unavailable: ${error instanceof Error ? error.message : 'unknown error'}`);
+        }
+    };
+    let planPanelShown = false;
+    const cellLinks = linkCellsToSteps(nbPanel, () => activePlan.steps, stepId => planPanel.highlight(stepId));
+    const planPanel = createPlanPanel({
+        host: plannerHost,
+        steps: () => (activeCellIndex > 0 ? activePlan.steps : []),
+        statuses: () => stepStatuses(),
+        versions,
+        goToCell,
+        currentCode: codeForStep,
+        onHover: stepId => cellLinks.highlightCell(stepId),
+        onActivity: setActivity,
+        rerunFrom,
+        checkDownstream,
+        askForApproach: async (stepId) => {
+            const step = activePlan.steps.find(item => item.id === stepId);
+            const code = codeForStep(stepId);
+            if (!step || code === null)
+                throw new Error('This step has no generated cell yet');
+            const spec = activeAgentSpecs.find(item => item.id === stepId) || cellAgentSpec(step, stepId);
+            const prior = activePlan.steps.slice(0, activePlan.steps.indexOf(step)).map(item => item.id);
+            const result = await refineCellWithNotebookKernel(panel, 'Write a different approach to this step that keeps the same inputs and outputs.', spec, code, prior);
+            if (result.kind === 'clarification')
+                throw new Error('The AI asked a question instead. Use REFINE CELL on the cell to answer it.');
+            return result.code;
+        }
+    });
+    versions.onChanged(() => {
+        syncNav();
+    });
+    const saveTab = html('button', 'aif-nav-tab', 'Save version');
+    saveTab.addEventListener('click', async () => {
+        const saved = await versions.saveCheckpoint();
+        setActivity(saved ? 'Saved your current work as a version.' : 'Nothing new to save: the notebook matches the current version.');
+    });
+    const stepsTab = html('button', 'aif-nav-tab', 'Sequence');
+    stepsTab.addEventListener('click', () => {
+        // From a full page, Sequence means "back to the notebook, with the steps beside it".
+        if (planWorkspace.isOpen() || impactWorkspace.isOpen() || versions.isOpen()) {
+            notebookTab.click();
+            planPanel.setOpen(true);
+        }
+        else {
+            planPanel.setOpen(!planPanel.isOpen());
+        }
+        syncNav();
+    });
+    const planTab = html('button', 'aif-nav-tab', 'High-level planner');
     const notebookTab = html('button', 'aif-nav-tab', 'Notebook');
     const versionsTab = versions.button();
     versionsTab.classList.add('aif-nav-tab');
     const location = html('span', 'aif-nav-location');
     const runCells = html('button', 'aif-nav-run');
-    [planTab, notebookTab, runCells].forEach(item => { item.type = 'button'; });
+    [planTab, notebookTab, stepsTab, saveTab, runCells].forEach(item => { item.type = 'button'; });
     const nav = html('nav', 'aif-nav');
     nav.setAttribute('aria-label', 'Planner navigation');
-    nav.append(planTab, notebookTab, versionsTab, location, html('span', 'aif-plan-spacer'), runCells);
+    nav.append(planTab, notebookTab, stepsTab, versionsTab, saveTab, location, html('span', 'aif-plan-spacer'), runCells);
     function syncNav() {
         const planOpen = planWorkspace.isOpen() || impactWorkspace.isOpen();
         planTab.classList.toggle('aif-nav-tab-on', planOpen);
         notebookTab.classList.toggle('aif-nav-tab-on', !planOpen);
         planTab.disabled = !activePlan.steps.length;
-        planTab.title = activePlan.steps.length ? 'Open the plan' : 'Ask a question to create a plan';
+        planTab.title = activePlan.steps.length
+            ? 'The full plan: chat with the planner, see every step, and revise the plan'
+            : 'Ask a question in the prompt to create a plan';
         location.textContent = versions.location() || '';
         const stale = staleCellIds().size;
         runCells.hidden = !stale && !runningCells;
         runCells.disabled = runningCells;
         runCells.textContent = runningCells ? 'Running…' : `Run ${stale} cell${stale === 1 ? '' : 's'} that need it`;
         planWorkspace.refreshOverview(overviewView());
+        // The panel opens once, when the first planned cell exists; after that the user decides.
+        stepsTab.disabled = activeCellIndex === 0;
+        saveTab.disabled = activeCellIndex === 0;
+        stepsTab.title = stepsTab.disabled
+            ? 'Approve a plan and create its first cell to see the step sequence'
+            : 'The plan\'s steps beside the notebook: switch approaches and find each step\'s cell';
+        saveTab.title = saveTab.disabled
+            ? 'Approve a plan and create its first cell first'
+            : 'Save your current edits as a version you can return to';
+        if (activeCellIndex > 0 && !planPanelShown) {
+            planPanelShown = true;
+            planPanel.setOpen(true);
+        }
+        // Only one view of the plan at a time: a full page covers the sequence panel.
+        planPanel.setCovered(planOpen || versions.isOpen());
+        stepsTab.classList.toggle('aif-nav-tab-on', planPanel.isOpen() && !planOpen && !versions.isOpen());
+        planPanel.node.style.top = `${toolbarHeight()}px`;
+        if (planPanel.isOpen())
+            planPanel.render();
+        cellLinks.refresh();
     }
     planTab.addEventListener('click', () => {
         versions.close();
@@ -1717,13 +1858,13 @@ function createPrompt(panel, hostNode) {
     const submit = async () => {
         const request = input.value.trim();
         if (!request) {
-            setActivity('Global supervisor: ask a question or describe a concrete notebook task to begin.');
+            setActivity('Ask a question or describe a concrete notebook task to begin.');
             return;
         }
         pendingRequest = request;
         input.value = request;
         renderAcknowledgements([
-            { label: 'Global supervisor', status: 'RECEIVED' },
+            { label: 'High-level planner', status: 'RECEIVED' },
             { label: 'Notebook controller', status: 'CONTEXT ATTACHED' }
         ]);
         input.value = '';
@@ -1732,20 +1873,21 @@ function createPrompt(panel, hostNode) {
         const minimumThinkingTime = new Promise(resolve => window.setTimeout(resolve, 1100));
         try {
             const [turn] = await Promise.all([converseWithNotebookKernel(panel, request), minimumThinkingTime]);
-            setActivity(`Global supervisor: ${turn.message}${turn.question ? `  ${turn.question}` : ''}`);
+            setActivity(`${turn.message}${turn.question ? `  ${turn.question}` : ''}`);
             const needsPlan = (turn.kind === 'plan' && turn.requires_confirmation) || isConcreteWorkflowRequest(request);
             if (!needsPlan) {
                 setStage('conversation');
                 return;
             }
-            setActivity('Global supervisor: drafting a plan for review. A local model can take a minute or more.');
+            setActivity('Drafting a plan for review. A local model can take a minute or more.');
             const draft = await callPlannerReview(panel, 'draft_plan_in_notebook', { request }, 'plan draft', MODEL_TIMEOUT_MS, 'plan_session');
-            await versions.commit('Saved edits before new plan', 'edit');
+            // Unsaved hand edits to the old plan's cells become one checkpoint first.
+            await versions.commit('Edits before new plan', 'edit');
             activePlan = { request, title: draft.title, steps: draft.steps.map(step => ({ ...step })), decision_point: draft.decision_point, decisions: (draft.decisions || []).map(item => ({ ...item })) };
             setStage('plan');
-            setActivity(`Global supervisor: ${draft.steps.length}-step plan ready for review.`);
+            setActivity(`${draft.steps.length}-step plan ready for review.`);
             planWorkspace.open(request, draft, toolbarHeight());
-            void versions.commit(`Plan: ${draft.title}`, 'plan');
+            void versions.startPlan(`Plan: ${draft.title}`);
         }
         catch (error) {
             await minimumThinkingTime;
@@ -1757,7 +1899,7 @@ function createPrompt(panel, hostNode) {
         if (!proposedBranches.length) {
             const stageBefore = stage;
             setStage('thinking');
-            setActivity('Global supervisor: preparing experiment branches. A local model can take a minute or more.');
+            setActivity('Preparing experiment branches. A local model can take a minute or more.');
             try {
                 proposedBranches = (await proposeWithNotebookKernel(panel, pendingRequest)).branches;
                 if (!proposedBranches.length)
@@ -1773,7 +1915,7 @@ function createPrompt(panel, hostNode) {
         notebook.classList.add('aif-branch-tree-active');
         renderBranches();
         setStage('branches');
-        setActivity(`Global supervisor → ${branchSpecs.length} cell agents: parallel alternatives materialized from the shared preparation.`);
+        setActivity(`High-level planner → ${branchSpecs.length} cell agents: parallel alternatives materialized from the shared preparation.`);
         revealNativeNotebook([...activeAgentSpecs, ...branchSpecs]);
         window.setTimeout(() => markNativeBranchCells(panel), 950);
     };

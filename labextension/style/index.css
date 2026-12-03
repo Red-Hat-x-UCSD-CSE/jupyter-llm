@@ -385,3 +385,49 @@
 .aif-plan-decision-option:hover:not(:disabled), .aif-plan-decision-skip:hover:not(:disabled) { background: #f0f5fa; }
 .aif-plan-decision-option:focus-visible, .aif-plan-decision-skip:focus-visible { outline: 2px solid #336eb2; outline-offset: 1px; }
 .aif-plan-workspace .aif-plan-decision-on { border-color: #336eb2; border-style: solid; background: #336eb2; color: #fff; }
+
+/* Docked plan panel (steps beside the notebook) */
+.aif-plan-panel-open > .jp-NotebookPanel-notebook { width: calc(100% - 320px) !important; }
+.aif-plan-panel { position: absolute; z-index: 10020; top: 0; right: 0; bottom: 0; display: flex; box-sizing: border-box; width: 320px; flex-direction: column; gap: 8px; padding: 12px; overflow-y: auto; overscroll-behavior: contain; border-left: 1px solid #d1c7ed; background: #fff; color: #212630; font-family: Inter, ui-sans-serif, system-ui, sans-serif; font-size: 12px; }
+.aif-plan-panel[hidden] { display: none; }
+.aif-plan-panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.aif-plan-panel-steps { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 0; list-style: none; }
+/* Cards match the planner graph; connectors carry the data passed down. */
+.aif-plan-panel-step { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; border: 1px solid #d1dbe8; border-radius: 9px; background: #fff; }
+.aif-plan-panel-step:has(details[open]) { z-index: 3; }
+.aif-plan-panel-step-missing { border-style: dashed; background: #f7f9fb; opacity: .6; }
+.aif-plan-panel-link { position: relative; min-height: 22px; margin-left: 22px; padding: 4px 0 4px 12px; overflow: hidden; border-left: 1.5px solid #a4b5c5; color: #40566e; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.aif-plan-panel-step.aif-step-linked { border-color: #735cb8; background: #f7f4ff; }
+.aif-plan-panel-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.aif-plan-panel-top strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aif-plan-panel-top .aif-plan-status { margin-left: auto; }
+.aif-plan-panel-number { color: #735cb8; font-size: 14px; }
+.aif-plan-panel-controls { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.aif-alt-chip { display: inline-flex; min-width: 22px; height: 22px; align-items: center; justify-content: center; box-sizing: border-box; padding: 0 6px; border: 1px solid #c9cfda; border-radius: 4px; background: #fff; color: #212630; font: 700 11px Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; list-style: none; }
+.aif-alt-chip::-webkit-details-marker { display: none; }
+.aif-alt-chip-on, .aif-alt-chip-on:disabled { border-color: #735cb8; background: #735cb8; color: #fff; cursor: default; }
+.aif-alt-plus { position: relative; }
+.aif-alt-plus-disabled > summary { opacity: .45; cursor: not-allowed; }
+.aif-alt-menu { position: absolute; z-index: 2; top: 26px; left: 0; display: flex; flex-direction: column; gap: 4px; padding: 6px; border: 1px solid #d1c7ed; border-radius: 5px; background: #fff; box-shadow: 0 3px 10px rgba(31, 45, 61, .12); white-space: nowrap; }
+.aif-plan-panel-go { margin-left: auto; padding: 2px 6px; border: 0; background: none; color: #336eb2; font: 700 10px Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; }
+.aif-plan-panel-warning { margin: 0; color: #9a5b00; font-size: 11px; }
+
+/* Cell headers naming the plan step */
+.aif-step-header { padding: 3px 8px; color: #5b4a99; font: 600 11px Inter, ui-sans-serif, system-ui, sans-serif; cursor: default; }
+.jp-Cell.aif-step-linked { outline: 2px solid #b9a8ea; outline-offset: -2px; }
+
+/* Remove an alternative (shown on hover) and warning actions */
+.aif-alt-holder { position: relative; display: inline-flex; }
+.aif-alt-remove { position: absolute; top: -6px; right: -6px; display: none; width: 14px; height: 14px; align-items: center; justify-content: center; padding: 0; border: 1px solid #c9cfda; border-radius: 50%; background: #fff; color: #b4474c; font: 700 10px/1 Inter, ui-sans-serif, system-ui, sans-serif; cursor: pointer; }
+.aif-alt-holder:hover .aif-alt-remove, .aif-alt-remove:focus-visible { display: inline-flex; }
+.aif-plan-panel-warning { display: flex; flex-direction: column; gap: 4px; }
+.aif-plan-panel-warning p { margin: 0; }
+.aif-plan-panel-warning-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.aif-plan-panel-warning-actions button { padding: 2px 6px; font-size: 9px; }
+
+/* Sequence panel: first-time hint and the "using" line */
+.aif-plan-panel-hint { display: flex; flex-direction: column; gap: 6px; margin: 0 10px 8px; padding: 8px 10px; border: 1px solid #d6d0f0; border-radius: 8px; background: #f6f4ff; color: #3d3a55; font-size: 11px; line-height: 1.4; }
+.aif-plan-panel-hint p { margin: 0; }
+.aif-plan-panel-hint button { align-self: flex-end; }
+.aif-plan-panel-hint[hidden] { display: none; }
+.aif-plan-panel-using { margin: 4px 0 0; color: #66708a; font-size: 10px; }

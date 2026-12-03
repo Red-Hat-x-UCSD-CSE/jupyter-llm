@@ -24,6 +24,26 @@ export type VersionResult = {
     current?: string;
     revision?: string;
 };
+export type StepAlternatives = Record<string, {
+    order: string[];
+    items: Record<string, {
+        label: string;
+        source: string;
+        code: string;
+    }>;
+}>;
+export type WarningSource = {
+    upstream: string;
+    built: string;
+    now: string;
+};
+export type StepState = {
+    alternatives: StepAlternatives;
+    choices: Record<string, string>;
+    warnings: Record<string, string[]>;
+    warningSources: Record<string, WarningSource[]>;
+};
+export type AlternativeSource = 'plus-ai' | 'plus-blank';
 export type SavedVersion = VersionSnapshot & {
     id: string;
     label: string;
@@ -48,14 +68,24 @@ type VersionDeps = {
 export declare function createVersionManager(deps: VersionDeps): {
     button: () => HTMLButtonElement;
     close: () => void;
+    isOpen: () => boolean;
     location: () => string | null;
     load: () => Promise<SavedVersion | null>;
     commit: (label: string, kind: string) => Promise<void>;
     snapshot: () => VersionSnapshot;
     withCellCodes: (snapshot: VersionSnapshot, updates: Record<string, string>) => VersionSnapshot;
     continueBranch: (base: VersionSnapshot, after: VersionSnapshot, label: string, results: VersionResult[]) => Promise<void>;
-    createBranch: (base: VersionSnapshot, candidate: VersionSnapshot, label: string, results: VersionResult[]) => Promise<boolean>;
+    createBranch: (base: VersionSnapshot, candidate: VersionSnapshot, label: string, results: VersionResult[], asAlternatives?: boolean) => Promise<boolean>;
     applyOnBranch: (base: VersionSnapshot, candidate: VersionSnapshot, label: string) => Promise<boolean>;
     recordReview: (base: VersionSnapshot, candidate: VersionSnapshot, chosen: 'keep' | 'revision', label: string, results: VersionResult[]) => Promise<void>;
+    amend: () => Promise<void>;
+    startPlan: (label: string) => Promise<void>;
+    endDraft: () => void;
+    addAlternative: (stepId: string, code: string, label: string, source: AlternativeSource) => Promise<string | null>;
+    chooseAlternative: (stepId: string, letter: string) => Promise<string | null>;
+    removeAlternative: (stepId: string, letter: string) => Promise<string | null>;
+    saveCheckpoint: () => Promise<boolean>;
+    stepState: () => StepState;
+    onChanged: (listener: () => void) => void;
 };
 export {};

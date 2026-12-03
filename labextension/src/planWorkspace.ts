@@ -56,7 +56,7 @@ export type PlanOverview = {
   onCreateNext: () => void;
 };
 
-const STATUS_LABELS: Record<StepStatus, string> = {
+export const STATUS_LABELS: Record<StepStatus, string> = {
   missing: 'NOT CREATED',
   stale: 'NEEDS RUN',
   current: 'UP TO DATE'
@@ -489,7 +489,7 @@ export function createPlanWorkspace(
       decisions = [...decisions.filter(item => remaining.has(item.step_id)), ...revision.decisions.filter(item => !known.has(item.id))];
       steps = withDecisionAnswers(revision.steps, decisions);
       if (!steps.some(step => step.id === selectedId)) selectedId = steps[0]?.id || null;
-      callbacks.onActivity('Global supervisor: plan revision applied.');
+      callbacks.onActivity('Plan revision applied.');
       finish('APPLIED');
       callbacks.onPlanChange(steps, `Chat revision: ${revision.summary}`.slice(0, 90), decisions);
     });
@@ -503,7 +503,7 @@ export function createPlanWorkspace(
     }
     actions.append(
       button('aif-plan-secondary', 'DISCARD', () => {
-        callbacks.onActivity('Global supervisor: plan revision discarded.');
+        callbacks.onActivity('Plan revision discarded.');
         finish('DISCARDED · PLAN UNCHANGED');
       })
     );
