@@ -1259,7 +1259,8 @@ function createPrompt(panel, hostNode) {
         send.textContent = canSubmit ? 'SEND' : 'RECEIVED';
         send.disabled = !canSubmit;
         input.disabled = !canSubmit;
-        planCard.hidden = nextStage !== 'workflow';
+        // Once every planned cell exists the card has nothing left to do; give the space to the cells.
+        planCard.hidden = nextStage !== 'workflow' || !proposedWorkflow[activeCellIndex];
         if (nextStage === 'workflow') {
             const nextCell = proposedWorkflow[activeCellIndex];
             confirmPlan.textContent = nextCell ? 'CREATE NEXT CELL' : 'SEQUENCE COMPLETE';
@@ -1398,6 +1399,8 @@ function createPrompt(panel, hostNode) {
     };
     const refreshPlanCard = () => {
         const next = proposedWorkflow[activeCellIndex];
+        if (!next)
+            planCard.hidden = true;
         planTitle.textContent = next ? `Next cell: ${next.title}` : 'Sequential workflow ready for review';
         planSteps.replaceChildren(html('li', '', next ? `Review and approve “${next.title}” as the next cell.` : 'All planned cells are in this version.'), html('li', '', 'Rerun cells after switching versions to rebuild variables and outputs.'));
     };
@@ -1706,7 +1709,7 @@ function createPrompt(panel, hostNode) {
     versions.onChanged(() => {
         syncNav();
     });
-    const saveTab = html('button', 'aif-nav-tab', 'Save version');
+    const saveTab = html('button', 'aif-nav-save', '💾 Save version');
     saveTab.addEventListener('click', async () => {
         const saved = await versions.saveCheckpoint();
         setActivity(saved ? 'Saved your current work as a version.' : 'Nothing new to save: the notebook matches the current version.');
@@ -1732,7 +1735,8 @@ function createPrompt(panel, hostNode) {
     [planTab, notebookTab, stepsTab, saveTab, runCells].forEach(item => { item.type = 'button'; });
     const nav = html('nav', 'aif-nav');
     nav.setAttribute('aria-label', 'Planner navigation');
-    nav.append(planTab, notebookTab, stepsTab, versionsTab, saveTab, location, html('span', 'aif-plan-spacer'), runCells);
+    // Tabs (places to go) on the left; actions (things to do) on the right.
+    nav.append(planTab, notebookTab, stepsTab, versionsTab, location, html('span', 'aif-plan-spacer'), saveTab, runCells);
     function syncNav() {
         const planOpen = planWorkspace.isOpen() || impactWorkspace.isOpen();
         planTab.classList.toggle('aif-nav-tab-on', planOpen);

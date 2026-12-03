@@ -431,3 +431,20 @@
 .aif-plan-panel-hint button { align-self: flex-end; }
 .aif-plan-panel-hint[hidden] { display: none; }
 .aif-plan-panel-using { margin: 4px 0 0; color: #66708a; font-size: 10px; }
+
+/* Notebook view: give the vertical space to the cells once they exist. The grey
+   bar repeats JupyterLab's own file tab and kernel status; the stage label is
+   only useful before the first cell. */
+.aif-notebook-host.aif-native-notebook .aif-topbar,
+.aif-notebook-host.aif-native-notebook .aif-state-label { display: none; }
+.aif-notebook-host.aif-native-notebook .aif-prompt-content { padding: 8px 24px; }
+.aif-notebook-host.aif-native-notebook .aif-prompt-card { height: 44px; align-items: center; }
+.aif-notebook-host.aif-native-notebook .aif-prompt-copy { display: flex; align-items: center; gap: 12px; padding: 0 0 0 14px; }
+.aif-notebook-host.aif-native-notebook .aif-prompt-input { margin-top: 0; font-size: 12px; }
+.aif-notebook-host.aif-native-notebook .aif-send { align-self: center; margin: 0 10px 0 0; }
+
+/* Save version is an action, not a tab: bordered button beside Run. */
+.aif-nav .aif-nav-save { margin: 0; padding: 4px 11px; border: 1px solid #336eb2; border-radius: 7px; background: #fff; color: #336eb2; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.aif-nav .aif-nav-save:hover:not(:disabled) { background: #e8f2ff; }
+.aif-nav .aif-nav-save:focus-visible { outline: 2px solid #336eb2; outline-offset: 1px; }
+.aif-nav .aif-nav-save:disabled { border-color: #c5ceda; color: #9aa5b3; cursor: default; }

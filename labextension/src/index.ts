@@ -1356,7 +1356,8 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
     send.textContent = canSubmit ? 'SEND' : 'RECEIVED';
     send.disabled = !canSubmit;
     input.disabled = !canSubmit;
-    planCard.hidden = nextStage !== 'workflow';
+    // Once every planned cell exists the card has nothing left to do; give the space to the cells.
+    planCard.hidden = nextStage !== 'workflow' || !proposedWorkflow[activeCellIndex];
     if (nextStage === 'workflow') {
       const nextCell = proposedWorkflow[activeCellIndex];
       confirmPlan.textContent = nextCell ? 'CREATE NEXT CELL' : 'SEQUENCE COMPLETE';
@@ -1517,6 +1518,7 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
 
   const refreshPlanCard = (): void => {
     const next = proposedWorkflow[activeCellIndex];
+    if (!next) planCard.hidden = true;
     planTitle.textContent = next ? `Next cell: ${next.title}` : 'Sequential workflow ready for review';
     planSteps.replaceChildren(
       html('li', '', next ? `Review and approve “${next.title}” as the next cell.` : 'All planned cells are in this version.'),
@@ -1824,7 +1826,7 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
   versions.onChanged(() => {
     syncNav();
   });
-  const saveTab = html('button', 'aif-nav-tab', 'Save version') as HTMLButtonElement;
+  const saveTab = html('button', 'aif-nav-save', '💾 Save version') as HTMLButtonElement;
   saveTab.addEventListener('click', async () => {
     const saved = await versions.saveCheckpoint();
     setActivity(saved ? 'Saved your current work as a version.' : 'Nothing new to save: the notebook matches the current version.');
@@ -1850,7 +1852,8 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
   [planTab, notebookTab, stepsTab, saveTab, runCells].forEach(item => { item.type = 'button'; });
   const nav = html('nav', 'aif-nav');
   nav.setAttribute('aria-label', 'Planner navigation');
-  nav.append(planTab, notebookTab, stepsTab, versionsTab, saveTab, location, html('span', 'aif-plan-spacer'), runCells);
+  // Tabs (places to go) on the left; actions (things to do) on the right.
+  nav.append(planTab, notebookTab, stepsTab, versionsTab, location, html('span', 'aif-plan-spacer'), saveTab, runCells);
 
   function syncNav(): void {
     const planOpen = planWorkspace.isOpen() || impactWorkspace.isOpen();

@@ -31,7 +31,7 @@
     "extension": true,
     "outputDir": "jupyter_ai_first_labextension/labextension",
     "_build": {
-      "load": "static/remoteEntry.8e23c2cdff77a7245f8e.js",
+      "load": "static/remoteEntry.f18727a4c78b00e00cbe.js",
       "extension": "./extension",
       "style": "./style"
     }
