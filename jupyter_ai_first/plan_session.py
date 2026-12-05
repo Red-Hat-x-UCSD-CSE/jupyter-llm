@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 import types
 from dataclasses import asdict
@@ -363,12 +364,19 @@ def notebook_context(namespace: Mapping[str, Any]) -> list[str]:
     return described
 
 
+def _log(message: str) -> None:
+    """Note for the Jupyter server log. Kernel stdout/stderr is read as the reply, so bypass it."""
+
+    print(f"[ai-first] {message}", file=sys.__stderr__, flush=True)
+
+
 def _ask_for_plan(provider: Any, user_prompt: str, allow_question: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Ask for a plan. With allow_question, a reply that is only a question comes back with no steps."""
 
     prompt = user_prompt
     problem = "the model returned no usable plan"
-    for _attempt in range(2):
+    for attempt in range(2):
+        started = time.perf_counter()
         try:
             payload = provider.complete_json(
                 system=(
@@ -382,10 +390,13 @@ def _ask_for_plan(provider: Any, user_prompt: str, allow_question: bool = False)
             steps = normalize_steps(payload.get("steps"))
             errors = validate_steps(steps)
             if not errors:
+                if attempt:
+                    _log(f"planner attempt {attempt + 1} succeeded after {time.perf_counter() - started:.0f}s")
                 return payload, steps
             problem = " ".join(errors)
         except (ProviderError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as error:
             problem = str(error)
+        _log(f"planner attempt {attempt + 1} gave no valid plan after {time.perf_counter() - started:.0f}s: {problem}")
         prompt = f"{user_prompt}\n\nCorrection: the previous plan was invalid: {problem} Return the full corrected JSON."
     raise ProviderError(f"The planner could not produce a valid plan: {problem}")
 
@@ -527,6 +538,36 @@ def _with_user_decisions(before: str, after: str) -> str:
     return "\n".join(lines)
 
 
+def _keep_renamed_ids(current: Sequence[Mapping[str, Any]], revised: list[dict[str, Any]], payload: dict[str, Any]) -> None:
+    """Give back the old id to a step the model only retitled.
+
+    Small models rename the id along with the title ("inspect-data" became
+    "look-at-data"), which the id-based diff reads as a remove plus an add.
+    A step in the same place whose purpose, specialist, inputs and outputs are
+    unchanged is the same step: keep its id here, in later steps' needs, and in
+    the model's raw steps and workflow picks.
+    """
+
+    new_ids = {step["id"] for step in revised}
+    old_ids = {step["id"] for step in current}
+    renamed: dict[str, str] = {}
+    for old, new in zip(current, revised):
+        if (new["id"] not in old_ids and old["id"] not in new_ids
+                and all(old.get(field) == new.get(field) for field in ("purpose", "agent_role", "inputs", "outputs"))):
+            renamed[new["id"]] = old["id"]
+    if not renamed:
+        return
+    for step in revised:
+        step["id"] = renamed.get(step["id"], step["id"])
+        step["depends_on"] = [renamed.get(dependency, dependency) for dependency in step.get("depends_on") or []]
+    for raw in payload.get("steps") or []:
+        if isinstance(raw, dict) and str(raw.get("id")) in renamed:
+            raw["id"] = renamed[str(raw["id"])]
+    for flow in payload.get("workflows") or []:
+        if isinstance(flow, dict) and isinstance(flow.get("picks"), dict):
+            flow["picks"] = {renamed.get(str(key), key): value for key, value in flow["picks"].items()}
+
+
 def revise_plan(
     provider: LLMProvider,
     *,
@@ -583,6 +624,7 @@ def revise_plan(
     if not revised:
         options = [str(item).strip() for item in payload.get("options") or [] if str(item).strip()]
         return {"kind": "question", "question": str(payload["question"]).strip(), "options": options[:MAX_QUESTION_OPTIONS]}
+    _keep_renamed_ids(current, revised, payload)
     previous = {step["id"]: step for step in current}
     for step in revised:
         if step["id"] in previous:

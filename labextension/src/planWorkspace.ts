@@ -85,7 +85,9 @@ const HISTORY_SENT = 6;
 const HISTORY_KEPT = 20;
 type KernelCall = (entryPoint: string, request: unknown, purpose: string, timeoutMs: number) => Promise<any>;
 
-const PLAN_TIMEOUT_MS = 180000;
+// A revision rewrites the whole plan (~1,000+ reply tokens, 1–2 min on a 7B model) and is
+// asked once more when invalid, so two attempts must fit.
+const PLAN_TIMEOUT_MS = 300000;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -624,7 +626,14 @@ export function createPlanWorkspace(
     const actions = el('div', 'aif-plan-actions');
     const finish = (note: string): void => {
       actions.replaceChildren(el('span', 'aif-plan-resolved', note));
-      remember('planner', note.startsWith('DISCARDED') ? 'The user discarded that change.' : `The user applied: ${revision.summary}`);
+      if (note.startsWith('DISCARDED')) {
+        // Forget the whole exchange: told "the user discarded that change", the 7B
+        // model still brought the discarded step back in the next proposal.
+        const asked = chatLog.map(turn => turn.role).lastIndexOf('user');
+        if (asked >= 0) chatLog.splice(asked);
+      } else {
+        remember('planner', `The user applied: ${revision.summary}`);
+      }
       pending = null;
       renderAll();
     };

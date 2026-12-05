@@ -370,6 +370,39 @@ class RevisionConversationTests(unittest.TestCase):
         self.assertTrue(result["wording_only"])
         self.assertIn("Renames ③ Print Names of Students Above Average → Filter Students Above Average", result["summary"])
 
+    def test_rename_that_also_changes_the_id_is_still_a_rename(self):
+        # qwen renamed "inspect-data" to "look-at-data" when asked only for a new title.
+        renamed = self.plan()
+        renamed[1] = {**renamed[1], "id": "typical-score", "title": "Typical Score"}
+        renamed[2] = {**renamed[2], "depends_on": ["typical-score"]}
+        reply = {"steps": renamed, "workflows": [{"name": "W1", "picks": {"typical-score": "main"}}]}
+        result = revise_plan(FakePlanner(reply), request="r", steps=self.plan(), instruction='rename step 2 to "Typical Score"')
+        self.assertTrue(result["wording_only"])
+        self.assertEqual([s["id"] for s in result["steps"]], [s["id"] for s in self.plan()])
+        self.assertEqual(result["steps"][2]["depends_on"], ["compute-average"])
+        self.assertIn("compute-average", result["workflows"][0]["picks"])
+        self.assertIn("Renames ② Compute the Class's Typical Score → Typical Score", result["summary"])
+
+    def test_new_id_with_a_new_purpose_is_still_a_replacement(self):
+        replaced = self.plan()
+        replaced[1] = {**replaced[1], "id": "compute-median", "title": "Median", "purpose": "Compute the median score."}
+        replaced[2] = {**replaced[2], "depends_on": ["compute-median"]}
+        result = revise_plan(FakePlanner({"steps": replaced}), request="r", steps=self.plan(), instruction="use the median in step 2")
+        self.assertIn("compute-median", [s["id"] for s in result["steps"]])
+        self.assertFalse(result["wording_only"])
+
+    def test_second_attempt_is_logged_outside_the_kernel_reply(self):
+        import contextlib, io, sys
+        from unittest import mock
+        bad = {"steps": [step("a", ["missing"])]}
+        good = {"steps": self.plan()}
+        log, reply = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "__stderr__", log), contextlib.redirect_stdout(reply):
+            revise_plan(FakePlanner(bad, good), request="r", steps=self.plan(), instruction="rename load")
+        self.assertIn("attempt 1 gave no valid plan", log.getvalue())
+        self.assertIn("attempt 2 succeeded", log.getvalue())
+        self.assertEqual(reply.getvalue(), "")
+
     def test_missing_step_number_asks_without_calling_the_model(self):
         planner = FakePlanner()
         result = revise_plan(planner, request="r", steps=self.plan(), instruction="remove step 7")
