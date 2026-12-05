@@ -341,6 +341,41 @@ export function createStoryManager(deps) {
             return story ? `${story.id} · ${story.name}` : '';
         },
         variantCode: (stepId, variantId) => { var _a, _b, _c, _d, _e; return (_e = (_d = (_c = (_b = (_a = store === null || store === void 0 ? void 0 : store.steps) === null || _a === void 0 ? void 0 : _a[stepId]) === null || _b === void 0 ? void 0 : _b.variants) === null || _c === void 0 ? void 0 : _c[variantId]) === null || _d === void 0 ? void 0 : _d.code) !== null && _e !== void 0 ? _e : null; },
+        // A workflow's steps in order, each with the code of its picked variant.
+        // The workflow you are on uses the notebook's cells, so unsaved edits count.
+        // `missing` lists steps that have no code yet (a workflow not fully built).
+        workflowCells: storyId => {
+            var _a;
+            const story = (_a = store === null || store === void 0 ? void 0 : store.stories) === null || _a === void 0 ? void 0 : _a[storyId];
+            if (!story)
+                return { cells: [], missing: [], picks: {} };
+            const live = storyId === state.active && !draftingPlan
+                ? new Map(managedCells().map(({ cell, key }) => [key, String(cell.getSource())]))
+                : new Map();
+            const names = (value) => (Array.isArray(value) ? value.map(String) : []);
+            const cells = [];
+            const missing = [];
+            const steps = story.steps || [];
+            steps.forEach((stepId, index) => {
+                var _a, _b, _c, _d, _e;
+                const step = (_a = store.steps) === null || _a === void 0 ? void 0 : _a[stepId];
+                if (!step)
+                    return;
+                const contract = step.contract || {};
+                const title = String(contract.title || stepId);
+                const variant = (_b = step.variants) === null || _b === void 0 ? void 0 : _b[(_c = story.picks) === null || _c === void 0 ? void 0 : _c[stepId]];
+                const code = (_e = (_d = live.get(stepId)) !== null && _d !== void 0 ? _d : variant === null || variant === void 0 ? void 0 : variant.code) !== null && _e !== void 0 ? _e : null;
+                if (code === null) {
+                    // Same wording as Build: name the variant only when the step has several.
+                    const approach = (step.order || []).length > 1 && variant ? `${variant.name}: ${variant.description || ''}` : undefined;
+                    missing.push({ contract: { ...contract, id: stepId, title }, approach, before: steps.slice(0, index) });
+                    return;
+                }
+                cells.push({ id: stepId, title, purpose: String(contract.purpose || ''), code: String(code), inputs: names(contract.inputs), outputs: names(contract.outputs) });
+            });
+            return { cells, missing, picks: { ...(story.picks || {}) } };
+        },
+        writeInto: (storyId, codes, variants) => plainOperation({ operation: 'write_into', story_id: storyId, codes, variants, ...(draftingPlan ? {} : { snapshot: snapshot() }) }, `${storyId}'s code not saved`),
         stepState: () => state,
         onChanged: listener => {
             listeners.push(listener);

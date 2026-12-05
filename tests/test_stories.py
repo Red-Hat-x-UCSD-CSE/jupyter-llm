@@ -598,6 +598,24 @@ class WorkflowStartTests(unittest.TestCase):
         self.assertEqual(store["steps"]["load"]["variants"]["v1"]["code"], "x")
         self.assertTrue(all(v["code"] is None for v in store["steps"]["clean"]["variants"].values()))
 
+    def test_write_into_fills_a_workflow_you_are_not_on(self):
+        store = self.begin()  # W1 is open; W2 (Fill) was never built
+        store = write_missing(store, {"load": "x = 1", "clean": "fill code"}, story_id="W2", other_story=True)
+        self.assertEqual(store["active"], "W1")
+        fill = store["stories"]["W2"]["picks"]["clean"]
+        self.assertEqual(store["steps"]["clean"]["variants"][fill]["code"], "fill code")
+        self.assertTrue(store["stories"]["W2"]["built"])
+        self.assertEqual(view(store)["undo_label"], "Wrote W2's code")
+
+    def test_write_into_operation_never_checks_out(self):
+        snap = {"plan": {"request": "r", "title": "T", "steps": self.POOL}, "cells": []}
+        result = apply_operation({"operation": "write_into", "store": self.begin(), "story_id": "W2",
+                                  "codes": {"load": "x = 1", "clean": "fill code"}, "variants": {"load": "v1", "clean": "v2"},
+                                  "snapshot": snap, "current_cells": []})
+        self.assertNotIn("checkout", result)
+        self.assertEqual(result["active"], "W1")
+        self.assertTrue(result["stories"][1]["built"])
+
     def test_last_output_is_latest_step_with_output(self):
         store = self.begin()
         store["stories"]["W1"]["outputs"] = {"load": "5 rows", "clean": ""}

@@ -358,6 +358,14 @@ export function createPlanPanel(deps) {
         rename.disabled = busy !== null;
         rename.title = `Rename ${state.active}`;
         storyBar.append(label, rename);
+        if (state.stories.length > 1) {
+            // With two workflows the button names the other one; with more, the page has pickers.
+            const others = state.stories.filter(story => story.id !== state.active);
+            const compare = button('aif-plan-secondary', others.length === 1 ? `COMPARE WITH ${others[0].id}` : 'COMPARE WORKFLOWS', () => deps.compareWorkflows());
+            compare.disabled = busy !== null;
+            compare.title = 'Run whole workflows side by side in temporary kernels and see where their results differ. The notebook is not changed.';
+            storyBar.append(compare);
+        }
         if (current && !current.built) {
             // A workflow the planner offered but nobody built yet: write only its missing cells.
             const build = button('aif-plan-approve aif-story-build', `BUILD ${current.id}`, async () => {

@@ -575,27 +575,65 @@ def compare_runs(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[dict
     return rows
 
 
+def _guarded_cell(code: str, index: int) -> GeneratedCell:
+    """The user's own cell, run so that an error is printed instead of stopping the branch.
+
+    Like a notebook cell, a bare expression on the last line has its value shown.
+    """
+
+    wrapper = (
+        "import ast as __aif_ast\n"
+        f"__aif_source = {code!r}\n"
+        "try:\n"
+        "    __aif_tree = __aif_ast.parse(__aif_source)\n"
+        "    __aif_last = __aif_tree.body.pop() if __aif_tree.body and isinstance(__aif_tree.body[-1], __aif_ast.Expr) else None\n"
+        "    exec(compile(__aif_tree, '<your cell>', 'exec'), globals())\n"
+        "    if __aif_last is not None:\n"
+        "        __aif_value = eval(compile(__aif_ast.Expression(__aif_last.value), '<your cell>', 'eval'), globals())\n"
+        "        if __aif_value is not None:\n"
+        "            print(repr(__aif_value))\n"
+        "except Exception as __aif_error:\n"
+        "    print(f'{type(__aif_error).__name__}: {__aif_error}')\n"
+    )
+    return GeneratedCell(id=f"your-cell-{index + 1}", title=f"Your cell {index + 1}", purpose="", code=wrapper)
+
+
 def run_comparison(
     branches: Sequence[ImplementationBranch],
     *,
     namespace: Mapping[str, Any],
     names: Sequence[str] | None = None,
+    ending: Sequence[str] = (),
     executor_factory: Callable[[str | None], Any] | None = None,
 ) -> dict[str, Any]:
-    """Run branches in isolated kernels and compare every ordered pair."""
+    """Run branches in isolated kernels and compare every ordered pair.
+
+    ``ending`` is the user's own cells after the last workflow step. They run
+    after every branch; what they print is reported as ``printed``.
+    """
 
     factory = executor_factory or (lambda bootstrap: JupyterBranchExecutor(bootstrap_code=bootstrap))
+    # Read as written for names; run guarded so one failing cell cannot hide the branch's results.
+    ending_cells = [GeneratedCell(id=f"your-cell-{index + 1}", title="", purpose="", code=code) for index, code in enumerate(ending)]
+    guarded = [_guarded_cell(code, index) for index, code in enumerate(ending)]
+    workflow_writes = {name for branch in branches for cell in branch.cells for name in analyze_cell(cell.code).writes}
 
     def run(branch: ImplementationBranch) -> dict[str, Any]:
-        result: dict[str, Any] = {"id": branch.id, "label": branch.label, "status": "error", "error": None, "outputs": {}}
-        needed = required_names(branch.cells)
+        result: dict[str, Any] = {"id": branch.id, "label": branch.label, "status": "error", "error": None, "outputs": {}, "printed": None}
+        with_ending = ImplementationBranch(id=branch.id, label=branch.label, hypothesis=branch.hypothesis, cells=[*branch.cells, *ending_cells])
+        # The ending may read notebook values, but never one a workflow step makes:
+        # that copy would come from the workflow the notebook is on, not this one.
+        needed = sorted(set(required_names(branch.cells)) | (set(required_names(with_ending.cells)) - workflow_writes))
         try:
             bootstrap, problems = capture_context(namespace, needed)
             if problems:
                 result["error"] = "; ".join(problems.values())
                 return result
-            probe_names = list(names) if names else _names_to_compare(branch)
-            executed = factory(bootstrap).execute_branch([*branch.cells, _probe_cell(probe_names)])
+            probe_names = list(names) if names else _names_to_compare(with_ending)
+            executed = factory(bootstrap).execute_branch([*branch.cells, *guarded, _probe_cell(probe_names)])
+            if guarded:
+                printed = [str(item.value) for item in executed[len(branch.cells):-1] if item.value]
+                result["printed"] = "\n".join(printed)
             text = str(executed[-1].value or "")
             if _PROBE_MARKER not in text:
                 result["error"] = "The branch kernel returned no result summary."
@@ -657,4 +695,5 @@ def compare_branches_in_notebook(request_json: str) -> None:
         )
         for item in request["branches"]
     ]
-    print(json.dumps(run_comparison(branches, namespace=shell.user_ns, names=request.get("names") or None)), flush=True)
+    ending = [str(code) for code in request.get("ending") or [] if str(code).strip()]
+    print(json.dumps(run_comparison(branches, namespace=shell.user_ns, names=request.get("names") or None, ending=ending)), flush=True)

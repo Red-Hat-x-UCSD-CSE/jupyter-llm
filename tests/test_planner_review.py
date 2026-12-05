@@ -244,6 +244,48 @@ class ComparisonTests(unittest.TestCase):
         rows = {row["name"]: row["state"] for row in result["comparisons"]["left|right"]}
         self.assertEqual(rows["final"], "different")
 
+    def test_ending_cells_run_after_each_branch_and_report_printed_text(self):
+        branches = [
+            ImplementationBranch(id=branch_id, label=branch_id, hypothesis="", cells=[
+                GeneratedCell(id="c", title="c", purpose="", code=f"result = {value}")
+            ])
+            for branch_id, value in (("left", 3), ("right", 4))
+        ]
+        ending = ["print('result is', result)\nshown = result * 2", "shown"]
+        result = run_comparison(branches, namespace={}, ending=ending, executor_factory=InProcessExecutor)
+        runs = {run["id"]: run for run in result["runs"]}
+        self.assertEqual(runs["left"]["printed"], "result is 3\n6")
+        self.assertEqual(runs["right"]["printed"], "result is 4\n8")
+        rows = {row["name"]: row["state"] for row in result["comparisons"]["left|right"]}
+        self.assertEqual(rows["shown"], "different")
+
+    def test_failing_ending_cell_reports_its_error_but_keeps_results(self):
+        branch = ImplementationBranch(id="b", label="B", hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code="mean = 2")])
+        result = run_comparison([branch], namespace={}, ending=["print(median)"], executor_factory=InProcessExecutor)
+        run = result["runs"][0]
+        self.assertEqual(run["status"], "ok")
+        self.assertIn("NameError", run["printed"])
+        self.assertIn("mean", run["outputs"])
+
+    def test_no_ending_cells_means_no_printed_text(self):
+        branch = ImplementationBranch(id="b", label="B", hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code="print('hi')\nx = 1")])
+        result = run_comparison([branch], namespace={}, executor_factory=InProcessExecutor)
+        self.assertIsNone(result["runs"][0]["printed"])
+
+    def test_ending_cell_reading_a_notebook_value_gets_a_copy(self):
+        branch = ImplementationBranch(id="b", label="B", hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code="x = 1")])
+        result = run_comparison([branch], namespace={"scale": 10}, ending=["print(x * scale)"], executor_factory=InProcessExecutor)
+        self.assertEqual(result["runs"][0]["printed"], "10")
+
+    def test_ending_cell_never_borrows_another_workflows_value_from_the_notebook(self):
+        made_result = ImplementationBranch(id="w1", label="W1", hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code="result = 3")])
+        named_other = ImplementationBranch(id="w2", label="W2", hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code="median_score = 4")])
+        # The notebook is on W1, so `result` exists there; W2 must not get a copy of it.
+        result = run_comparison([made_result, named_other], namespace={"result": 3}, ending=["print(result)"], executor_factory=InProcessExecutor)
+        runs = {run["id"]: run for run in result["runs"]}
+        self.assertEqual(runs["w1"]["printed"], "3")
+        self.assertIn("NameError", runs["w2"]["printed"])
+
     def test_required_names_excludes_values_made_by_the_branch(self):
         cells = [GeneratedCell(id="a", title="a", purpose="", code="b = raw"), GeneratedCell(id="c", title="c", purpose="", code="d = b")]
         self.assertEqual(required_names(cells), ["raw"])

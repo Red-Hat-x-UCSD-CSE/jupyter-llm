@@ -602,16 +602,24 @@ def undo(store: Any) -> dict[str, Any]:
 
 
 def write_missing(
-    store: Any, codes: Mapping[str, str], story_id: str | None = None, variants: Mapping[str, str] | None = None
+    store: Any, codes: Mapping[str, str], story_id: str | None = None, variants: Mapping[str, str] | None = None,
+    other_story: bool = False,
 ) -> dict[str, Any]:
     """Write code into the current workflow's variants that have none yet; never overwrite code.
 
     A build takes minutes. story_id and variants say what it was written for;
     code is not written into a different workflow or a variant picked since.
+    With other_story, code goes into story_id even when another workflow is
+    open (Compare writes a suggested workflow without switching to it).
     """
 
     updated = validate_store(store)
-    story = _active_story(updated)
+    if other_story:
+        if story_id not in updated["stories"]:
+            raise ValueError(f"There is no workflow {story_id}")
+        story = updated["stories"][story_id]
+    else:
+        story = _active_story(updated)
     if story_id is not None and story["id"] != story_id:
         raise ValueError(f"{story['id']} is open now, but the cells were written for {story_id}. Nothing was saved; switch back and Build again.")
     prior = _state(updated)
@@ -630,7 +638,7 @@ def write_missing(
         if variant["code"] is not None:
             variant["built_on"] = _built_on(updated, story, step_id)
     story["built"] = all(updated["steps"][step_id]["variants"][story["picks"][step_id]]["code"] is not None for step_id in story["steps"])
-    _push_undo(updated, f"Built {story['id']}", prior)
+    _push_undo(updated, f"Wrote {story['id']}'s code" if other_story and story["id"] != updated["active"] else f"Built {story['id']}", prior)
     return updated
 
 
@@ -783,6 +791,15 @@ def apply_operation(request: Mapping[str, Any]) -> dict[str, Any]:
             variants=request.get("variants"),
         )
         checkout = True
+    elif operation == "write_into":
+        # Code for a workflow you are not on: saved there, the notebook stays as it is.
+        store = write_missing(
+            sync(store, snapshot, "Updated cells") if snapshot is not None and store["active"] else store,
+            dict(request.get("codes") or {}),
+            story_id=str(request["story_id"]),
+            variants=request.get("variants"),
+            other_story=True,
+        )
     elif operation == "pick":
         store = pick(sync(store, snapshot, "Updated cells"), str(request["step_id"]), str(request["variant_id"]))
         checkout = True

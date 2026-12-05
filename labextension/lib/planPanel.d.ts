@@ -16,6 +16,7 @@ export type PlanPanelDeps = {
     };
     rerunFrom: (stepId: string) => Promise<void>;
     buildWorkflow: () => Promise<void>;
+    compareWorkflows: () => void;
     checkDownstream: (stepId: string, source: WarningSource) => Promise<void>;
     goToCell: (stepId: string) => void;
     tryAnotherWay: (stepId: string) => void;

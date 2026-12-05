@@ -36,6 +36,11 @@ export type StepState = {
   undoLabel: string | null;
 };
 export type VariantSource = 'plus-ai' | 'plus-blank' | 'refine' | 'review' | 'edit';
+// One step of a workflow, as code to run on its own (for comparing workflows).
+export type WorkflowStepCode = { id: string; title: string; purpose: string; code: string; inputs: string[]; outputs: string[] };
+// A step of a workflow that has no code yet, with what the cell AI needs to write it.
+export type UnwrittenStep = { contract: Record<string, any>; approach?: string; before: string[] };
+export type WorkflowCode = { cells: WorkflowStepCode[]; missing: UnwrittenStep[]; picks: Record<string, string> };
 
 type Checkout = {
   delete: string[];
@@ -74,6 +79,8 @@ export type StoryManager = {
   undo: () => Promise<string | null>;
   location: () => string;
   variantCode: (stepId: string, variantId: string) => string | null;
+  workflowCells: (storyId: string) => WorkflowCode;
+  writeInto: (storyId: string, codes: Record<string, string>, variants: Record<string, string>) => Promise<string | null>;
   stepState: () => StepState;
   onChanged: (listener: () => void) => void;
 };
@@ -394,6 +401,40 @@ export function createStoryManager(deps: StoryDeps): StoryManager {
       return story ? `${story.id} · ${story.name}` : '';
     },
     variantCode: (stepId, variantId) => store?.steps?.[stepId]?.variants?.[variantId]?.code ?? null,
+    // A workflow's steps in order, each with the code of its picked variant.
+    // The workflow you are on uses the notebook's cells, so unsaved edits count.
+    // `missing` lists steps that have no code yet (a workflow not fully built).
+    workflowCells: storyId => {
+      const story = store?.stories?.[storyId];
+      if (!story) return { cells: [], missing: [], picks: {} };
+      const live = storyId === state.active && !draftingPlan
+        ? new Map(managedCells().map(({ cell, key }) => [key, String(cell.getSource())]))
+        : new Map<string, string>();
+      const names = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : []);
+      const cells: WorkflowStepCode[] = [];
+      const missing: UnwrittenStep[] = [];
+      const steps: string[] = story.steps || [];
+      steps.forEach((stepId, index) => {
+        const step = store.steps?.[stepId];
+        if (!step) return;
+        const contract = step.contract || {};
+        const title = String(contract.title || stepId);
+        const variant = step.variants?.[story.picks?.[stepId]];
+        const code = live.get(stepId) ?? variant?.code ?? null;
+        if (code === null) {
+          // Same wording as Build: name the variant only when the step has several.
+          const approach = (step.order || []).length > 1 && variant ? `${variant.name}: ${variant.description || ''}` : undefined;
+          missing.push({ contract: { ...contract, id: stepId, title }, approach, before: steps.slice(0, index) });
+          return;
+        }
+        cells.push({ id: stepId, title, purpose: String(contract.purpose || ''), code: String(code), inputs: names(contract.inputs), outputs: names(contract.outputs) });
+      });
+      return { cells, missing, picks: { ...(story.picks || {}) } };
+    },
+    writeInto: (storyId, codes, variants) => plainOperation(
+      { operation: 'write_into', story_id: storyId, codes, variants, ...(draftingPlan ? {} : { snapshot: snapshot() }) },
+      `${storyId}'s code not saved`
+    ),
     stepState: () => state,
     onChanged: listener => {
       listeners.push(listener);

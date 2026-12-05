@@ -4,8 +4,10 @@ import { createImpactWorkspace } from './impactWorkspace';
 import { computeStepStatuses } from './planStatus';
 import { createPlanWorkspace } from './planWorkspace';
 import { createStoryManager } from './stories';
-import { createPlanPanel } from './planPanel';
-import { linkCellsToSteps } from './cellLink';
+import { createPlanPanel, stepNumber } from './planPanel';
+import { staleReadWarning } from './staleReads';
+import { createComparePage } from './compareWorkspace';
+import { linkCellsToSteps, sharedEndingCode } from './cellLink';
 import '../style/index.css';
 const PLUGIN_ID = 'jupyter-ai-first:global-prompt';
 const EXPERIMENT_NOTEBOOK = 'ai_first_blank.ipynb';
@@ -592,7 +594,8 @@ const COMPARISON_STATE_LABELS = {
 };
 // Side-by-side view of two branches: code first, then real outputs after an
 // explicit run in isolated kernels. Nothing here writes to the notebook.
-function buildBranchComparison(panel, branches, names, onActivity, onChoose, onResults) {
+function buildBranchComparison(panel, branches, names, onActivity, onChoose, onResults, extras = {}) {
+    const unwritten = (branch) => { var _a; return ((_a = extras.unwritten) === null || _a === void 0 ? void 0 : _a.call(extras, branch)) || []; };
     const node = html('div', 'aif-compare-view');
     const toolbar = html('div', 'aif-compare-toolbar');
     const picker = (selected, label) => {
@@ -621,6 +624,15 @@ function buildBranchComparison(panel, branches, names, onActivity, onChoose, onR
     node.append(toolbar, columns, results);
     let comparison = null;
     const selected = () => [branches[Number(leftPicker.value)], branches[Number(rightPicker.value)]];
+    const toWrite = () => {
+        const [left, right] = selected();
+        return (left.id === right.id ? [left] : [left, right]).filter(branch => unwritten(branch).length);
+    };
+    // One button: it writes any missing code first, and says so.
+    const runLabel = () => {
+        const pending = toWrite();
+        return pending.length ? `WRITE ${pending.map(branch => branch.id).join(' + ')} & RUN SIDE BY SIDE` : 'RUN SIDE BY SIDE';
+    };
     const renderResults = () => {
         results.replaceChildren();
         if (!comparison)
@@ -630,13 +642,20 @@ function buildBranchComparison(panel, branches, names, onActivity, onChoose, onR
             results.append(html('div', 'aif-compare-note', 'Choose two different branches to compare.'));
             return;
         }
+        if (toWrite().length) {
+            results.append(html('div', 'aif-compare-note', `${toWrite().map(branch => branch.id).join(' and ')} still ${toWrite().length === 1 ? 'has' : 'have'} steps without code. Click the button above to write them and run.`));
+            return;
+        }
         [left, right].forEach(branch => {
             const failed = comparison === null || comparison === void 0 ? void 0 : comparison.runs.find(item => item.id === branch.id && item.status !== 'ok');
             if (failed)
                 results.append(html('div', 'aif-compare-error', `${branch.label} did not finish: ${failed.error || 'unknown error'}`));
         });
         const rows = comparison.comparisons[`${left.id}|${right.id}`] || [];
-        if (!rows.length) {
+        const leftRun = comparison.runs.find(item => item.id === left.id);
+        const rightRun = comparison.runs.find(item => item.id === right.id);
+        const printed = (leftRun === null || leftRun === void 0 ? void 0 : leftRun.printed) != null || (rightRun === null || rightRun === void 0 ? void 0 : rightRun.printed) != null;
+        if (!rows.length && !printed) {
             results.append(html('div', 'aif-compare-note', 'These branches produced no comparable named outputs.'));
             return;
         }
@@ -657,12 +676,34 @@ function buildBranchComparison(panel, branches, names, onActivity, onChoose, onR
             tr.append(html('td', 'aif-compare-name', row.name), value(row.left), value(row.right), state);
             table.append(tr);
         });
+        if (printed) {
+            // What the user's own ending cells printed after each branch; shown first.
+            const both = (leftRun === null || leftRun === void 0 ? void 0 : leftRun.status) === 'ok' && (rightRun === null || rightRun === void 0 ? void 0 : rightRun.status) === 'ok';
+            const state = !both ? 'unavailable' : (leftRun === null || leftRun === void 0 ? void 0 : leftRun.printed) === (rightRun === null || rightRun === void 0 ? void 0 : rightRun.printed) ? 'same' : 'different';
+            const tr = document.createElement('tr');
+            tr.className = 'aif-compare-printed';
+            const value = (text) => {
+                const cell = html('td', '');
+                cell.append(html('pre', 'aif-compare-value', text || (text === '' ? '(printed nothing)' : '—')));
+                return cell;
+            };
+            const stateCell = html('td', '');
+            stateCell.append(html('span', `aif-compare-state aif-compare-state-${state}`, COMPARISON_STATE_LABELS[state]));
+            tr.append(html('td', 'aif-compare-name', 'printed by your cells'), value(leftRun === null || leftRun === void 0 ? void 0 : leftRun.printed), value(rightRun === null || rightRun === void 0 ? void 0 : rightRun.printed), stateCell);
+            head.after(tr);
+        }
         results.append(table);
     };
     const renderColumns = () => {
         columns.replaceChildren(...selected().map(branch => {
+            var _a;
             const column = html('article', 'aif-compare-column');
-            const code = html('pre', 'aif-compare-code', branch.cells.map(cell => `# ${cell.title}\n${cell.code}`).join('\n\n'));
+            const missing = unwritten(branch);
+            const code = html('pre', 'aif-compare-code', [
+                ...branch.cells.map(cell => `# ${cell.title}\n${cell.code}`),
+                ...missing.map(title => `# ${title}\n# (no code yet: written when you click Run)`),
+                ...(((_a = extras.ending) === null || _a === void 0 ? void 0 : _a.length) ? [`# ── Your own cells ──\n${extras.ending.join('\n\n')}`] : [])
+            ].join('\n\n'));
             column.append(html('strong', 'aif-compare-title', branch.label), html('p', 'aif-compare-hypothesis', branch.hypothesis), code);
             if (onChoose) {
                 const choose = html('button', 'aif-compare-choose', `USE “${branch.label}”`);
@@ -672,17 +713,33 @@ function buildBranchComparison(panel, branches, names, onActivity, onChoose, onR
             }
             return column;
         }));
+        run.textContent = runLabel();
         renderResults();
     };
     leftPicker.addEventListener('change', renderColumns);
     rightPicker.addEventListener('change', renderColumns);
     run.addEventListener('click', async () => {
+        var _a;
         run.disabled = true;
-        run.textContent = 'RUNNING…';
-        runStatus.textContent = 'The branch kernels are executing independently…';
-        onActivity('High-level planner → branch kernels: side-by-side run requested.');
+        leftPicker.disabled = rightPicker.disabled = true;
         try {
-            comparison = await callPlannerReview(panel, 'compare_branches_in_notebook', { branches, names }, 'branch comparison', 120000);
+            for (const branch of toWrite()) {
+                run.textContent = `WRITING ${branch.id}…`;
+                const written = await ((_a = extras.write) === null || _a === void 0 ? void 0 : _a.call(extras, branch, message => { runStatus.textContent = message; }));
+                if (!written || typeof written === 'string') {
+                    runStatus.textContent = `Not run: ${written || 'the missing code could not be written'}. The notebook is unchanged.`;
+                    onActivity(runStatus.textContent);
+                    return;
+                }
+                branches[branches.indexOf(branch)] = written;
+                renderColumns();
+            }
+            run.textContent = 'RUNNING…';
+            runStatus.textContent = 'The branch kernels are executing independently…';
+            onActivity('High-level planner → branch kernels: side-by-side run requested.');
+            // Only branches with all their code can run.
+            const runnable = branches.filter(branch => !unwritten(branch).length);
+            comparison = await callPlannerReview(panel, 'compare_branches_in_notebook', { branches: runnable, names, ending: extras.ending || [] }, 'branch comparison', 120000);
             const finished = comparison.runs.filter(item => item.status === 'ok').length;
             runStatus.textContent = `${finished} of ${comparison.runs.length} branches finished.`;
             onActivity(`High-level planner ← branch kernels: ${runStatus.textContent}`);
@@ -698,7 +755,8 @@ function buildBranchComparison(panel, branches, names, onActivity, onChoose, onR
         }
         finally {
             run.disabled = false;
-            run.textContent = 'RUN SIDE BY SIDE';
+            leftPicker.disabled = rightPicker.disabled = false;
+            run.textContent = runLabel();
         }
     });
     renderColumns();
@@ -1144,6 +1202,7 @@ function createPrompt(panel, hostNode) {
         comparison: (branches, names, onResults) => buildBranchComparison(panel, branches, names, setActivity, undefined, onResults),
         top: toolbarHeight
     });
+    const comparePage = createComparePage(plannerHost, toolbarHeight);
     // These are populated only by a successful live supervisory response. An
     // unavailable model must never turn into an invented workflow or branch.
     let proposedBranches = [];
@@ -1757,6 +1816,65 @@ function createPrompt(panel, hostNode) {
             setActivity(`Downstream review unavailable: ${error instanceof Error ? error.message : 'unknown error'}`);
         }
     };
+    // Compare whole workflows: the one you are on first, then the others in order.
+    // A workflow the planner suggested but nobody built is included: Run writes
+    // its missing steps first (saved into it, without switching to it).
+    const compareWorkflows = () => {
+        const state = versions.stepState();
+        const ordered = [...state.stories].sort((a, b) => Number(b.id === state.active) - Number(a.id === state.active));
+        const missingTitles = new Map();
+        const toBranch = (story) => {
+            const { cells, missing } = versions.workflowCells(story.id);
+            const branch = {
+                id: story.id,
+                label: `${story.id} · ${story.name}`,
+                hypothesis: story.pitch || story.path,
+                cells: cells.map((cell, index) => ({ ...cell, depends_on: index ? [cells[index - 1].id] : [] }))
+            };
+            if (missing.length)
+                missingTitles.set(branch, missing.map(item => String(item.contract.title)));
+            return branch;
+        };
+        const branches = ordered.map(toBranch).filter(branch => branch.cells.length || missingTitles.has(branch));
+        const ending = sharedEndingCode(nbPanel);
+        const notes = ['Each workflow runs from its first step in its own temporary kernel, using copies of any notebook values it needs. Your notebook and its kernel are not changed.'];
+        if (ending.length)
+            notes.push(`Your own ${ending.length === 1 ? 'cell' : `${ending.length} cells`} after the last step ${ending.length === 1 ? 'runs' : 'run'} at the end of each workflow; "printed by your cells" shows what ${ending.length === 1 ? 'it' : 'they'} printed.`);
+        const write = async (branch, onProgress) => {
+            const story = versions.stepState().stories.find(item => item.id === branch.id);
+            if (!story)
+                return `${branch.id} no longer exists`;
+            const { missing, picks } = versions.workflowCells(branch.id);
+            const codes = {};
+            for (const [index, item] of missing.entries()) {
+                onProgress(`Writing ${branch.id}: ${item.contract.title} (${index + 1} of ${missing.length}). A local model can take a minute or more.`);
+                try {
+                    const cell = await generateCellWithNotebookKernel(panel, pendingRequest || activePlan.request, { ...item.contract, code: '', approach: item.approach }, item.before);
+                    codes[String(item.contract.id)] = cell.code;
+                }
+                catch (error) {
+                    return `${item.contract.title} could not be written: ${error instanceof Error ? error.message : 'the cell agent failed'}`;
+                }
+            }
+            const failed = await versions.writeInto(branch.id, codes, picks);
+            if (failed)
+                return failed;
+            onProgress(`Wrote ${missing.length} step${missing.length === 1 ? '' : 's'} into ${branch.id}. Running…`);
+            setActivity(`Wrote ${branch.id}'s missing code (you are still on ${versions.location()}).`);
+            return toBranch(story);
+        };
+        const current = state.stories.find(story => story.id === state.active);
+        const body = branches.length >= 2
+            ? buildBranchComparison(panel, branches, [], setActivity, undefined, undefined, { ending, unwritten: branch => missingTitles.get(branch) || [], write })
+            : null;
+        if (!body)
+            notes.push('At least two workflows are needed to compare.');
+        comparePage.open({ title: current ? `${current.id} · ${current.name} vs. other workflows` : 'Workflows side by side', notes, body }, () => {
+            comparePage.close();
+            syncNav();
+        });
+        syncNav();
+    };
     let planPanelShown = false;
     const cellLinks = linkCellsToSteps(nbPanel, () => activePlan.steps, stepId => planPanel.highlight(stepId));
     const planPanel = createPlanPanel({
@@ -1765,6 +1883,7 @@ function createPrompt(panel, hostNode) {
         statuses: () => stepStatuses(),
         stories: versions,
         buildWorkflow: () => buildWorkflow(),
+        compareWorkflows,
         goToCell,
         currentCode: codeForStep,
         onHover: stepId => cellLinks.highlightCell(stepId),
@@ -1819,8 +1938,10 @@ function createPrompt(panel, hostNode) {
     // Tabs (places to go) on the left; actions (things to do) on the right.
     nav.append(planTab, notebookTab, location, html('span', 'aif-plan-spacer'), undoButton, saveTab, runCells);
     function syncNav() {
-        const planOpen = planWorkspace.isOpen() || impactWorkspace.isOpen();
-        planTab.classList.toggle('aif-nav-tab-on', planOpen);
+        const comparing = comparePage.isOpen();
+        const planOpen = planWorkspace.isOpen() || impactWorkspace.isOpen() || comparing;
+        // The compare page belongs to neither tab, so neither is lit while it is open.
+        planTab.classList.toggle('aif-nav-tab-on', planOpen && !comparing);
         notebookTab.classList.toggle('aif-nav-tab-on', !planOpen);
         planTab.title = activePlan.steps.length
             ? 'The full plan: chat with the planner, see every step, and revise the plan'
@@ -1853,6 +1974,7 @@ function createPrompt(panel, hostNode) {
     planTab.addEventListener('click', () => {
         if (impactWorkspace.isOpen())
             return;
+        comparePage.close();
         if (activeCellIndex > 0) {
             planWorkspace.showOverview(activePlan.request, activePlan.title, activePlan.steps, overviewView(), toolbarHeight());
         }
@@ -1881,7 +2003,10 @@ function createPrompt(panel, hostNode) {
         syncNav();
     });
     notebookTab.addEventListener('click', () => {
-        if (impactWorkspace.isOpen()) {
+        if (comparePage.isOpen()) {
+            comparePage.close();
+        }
+        else if (impactWorkspace.isOpen()) {
             impactWorkspace.back();
         }
         else if (planWorkspace.isOpen()) {
@@ -1911,11 +2036,30 @@ function createPrompt(panel, hostNode) {
         }
     });
     const onCellExecuted = (_sender, args) => {
+        var _a, _b;
         if (args.notebook !== nbPanel.content)
             return;
         runOrder += 1;
         runs.set(args.cell.model.id, { source: String(args.cell.model.sharedModel.getSource()), order: runOrder, ok: args.success });
         queueNavSync();
+        // The user's own cell ran fine, but may show a value from a step that needs a run.
+        const aif = (_b = (_a = args.cell.model).getMetadata) === null || _b === void 0 ? void 0 : _b.call(_a, 'aif');
+        if (args.success && args.cell.model.type === 'code' && !(aif === null || aif === void 0 ? void 0 : aif.id)) {
+            const statuses = stepStatuses();
+            const codeByStep = new Map(generatedCells().map(cell => [cell.stepId, cell.source]));
+            const warning = staleReadWarning(String(args.cell.model.sharedModel.getSource()), activePlan.steps
+                .map((step, index) => ({ step, index }))
+                .filter(({ step }) => codeByStep.has(step.id))
+                .map(({ step, index }) => ({
+                number: stepNumber(index),
+                title: step.title,
+                code: codeByStep.get(step.id),
+                outputs: step.outputs || [],
+                stale: statuses[step.id] === 'stale'
+            })));
+            if (warning)
+                setActivity(warning);
+        }
     };
     const onKernelStatus = (_sender, state) => {
         if (state !== 'restarting' && state !== 'autorestarting')

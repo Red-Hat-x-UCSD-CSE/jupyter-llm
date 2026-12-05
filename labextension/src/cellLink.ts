@@ -1,5 +1,6 @@
 // Links each generated cell to its plan step: a header naming the step, and
-// hover highlighting in both directions with the plan panel.
+// hover highlighting in both directions with the plan panel. Also marks where
+// the user's own cells after the last step begin (the shared ending).
 
 import { NotebookPanel } from '@jupyterlab/notebook';
 import { PlanStep } from './planWorkspace';
@@ -10,6 +11,28 @@ function stepIdOf(widget: any): string | null {
   const aif = widget.model.getMetadata?.('aif') as Record<string, unknown> | undefined;
   return aif?.id && !aif.branch ? String(aif.id) : null;
 }
+
+// Cells after the last workflow cell that are not workflow cells: the user's
+// own ending (e.g. printing the result). Compare runs them after every workflow.
+function endingStart(widgets: any[]): number {
+  let last = -1;
+  widgets.forEach((widget, index) => {
+    if (stepIdOf(widget)) last = index;
+  });
+  return last < 0 ? -1 : last + 1;
+}
+
+export function sharedEndingCode(panel: NotebookPanel): string[] {
+  const widgets = panel.content.widgets as any[];
+  const start = endingStart(widgets);
+  if (start < 0) return [];
+  return widgets.slice(start)
+    .filter(widget => widget?.model?.type === 'code' && !widget.model.getMetadata?.('aif'))
+    .map(widget => String(widget.model.sharedModel.getSource()))
+    .filter(code => code.trim());
+}
+
+const ENDING_NOTE = 'Your own cells: not part of any workflow. They stay here when you switch workflows, and Compare runs them after each workflow.';
 
 // Only the step's number and name: the Steps panel already says what it uses and makes.
 export function headerText(step: PlanStep, index: number): string {
@@ -25,9 +48,18 @@ export function linkCellsToSteps(
 
   const refresh = (): void => {
     const plan = steps();
-    panel.content.widgets.forEach((widget: any) => {
+    const ending = endingStart(panel.content.widgets as any[]);
+    panel.content.widgets.forEach((widget: any, position: number) => {
       const node: HTMLElement = widget.node;
       node.querySelector(':scope > .aif-step-header')?.remove();
+      node.querySelector(':scope > .aif-ending-divider')?.remove();
+      if (position === ending) {
+        const divider = document.createElement('div');
+        divider.className = 'aif-ending-divider';
+        divider.textContent = 'Your own cells · run after every workflow in Compare';
+        divider.title = ENDING_NOTE;
+        node.prepend(divider);
+      }
       const stepId = stepIdOf(widget);
       node.classList.toggle('aif-step-linked', stepId !== null && stepId === highlighted);
       if (!stepId) return;

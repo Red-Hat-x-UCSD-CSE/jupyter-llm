@@ -1,5 +1,6 @@
 // Links each generated cell to its plan step: a header naming the step, and
-// hover highlighting in both directions with the plan panel.
+// hover highlighting in both directions with the plan panel. Also marks where
+// the user's own cells after the last step begin (the shared ending).
 import { stepNumber } from './planPanel';
 function stepIdOf(widget) {
     var _a, _b, _c;
@@ -8,6 +9,27 @@ function stepIdOf(widget) {
     const aif = (_c = (_b = widget.model).getMetadata) === null || _c === void 0 ? void 0 : _c.call(_b, 'aif');
     return (aif === null || aif === void 0 ? void 0 : aif.id) && !aif.branch ? String(aif.id) : null;
 }
+// Cells after the last workflow cell that are not workflow cells: the user's
+// own ending (e.g. printing the result). Compare runs them after every workflow.
+function endingStart(widgets) {
+    let last = -1;
+    widgets.forEach((widget, index) => {
+        if (stepIdOf(widget))
+            last = index;
+    });
+    return last < 0 ? -1 : last + 1;
+}
+export function sharedEndingCode(panel) {
+    const widgets = panel.content.widgets;
+    const start = endingStart(widgets);
+    if (start < 0)
+        return [];
+    return widgets.slice(start)
+        .filter(widget => { var _a, _b, _c; return ((_a = widget === null || widget === void 0 ? void 0 : widget.model) === null || _a === void 0 ? void 0 : _a.type) === 'code' && !((_c = (_b = widget.model).getMetadata) === null || _c === void 0 ? void 0 : _c.call(_b, 'aif')); })
+        .map(widget => String(widget.model.sharedModel.getSource()))
+        .filter(code => code.trim());
+}
+const ENDING_NOTE = 'Your own cells: not part of any workflow. They stay here when you switch workflows, and Compare runs them after each workflow.';
 // Only the step's number and name: the Steps panel already says what it uses and makes.
 export function headerText(step, index) {
     return `${stepNumber(index)} ${step.title}`;
@@ -17,10 +39,19 @@ export function linkCellsToSteps(panel, steps, onHover) {
     let highlighted = null;
     const refresh = () => {
         const plan = steps();
-        panel.content.widgets.forEach((widget) => {
-            var _a;
+        const ending = endingStart(panel.content.widgets);
+        panel.content.widgets.forEach((widget, position) => {
+            var _a, _b;
             const node = widget.node;
             (_a = node.querySelector(':scope > .aif-step-header')) === null || _a === void 0 ? void 0 : _a.remove();
+            (_b = node.querySelector(':scope > .aif-ending-divider')) === null || _b === void 0 ? void 0 : _b.remove();
+            if (position === ending) {
+                const divider = document.createElement('div');
+                divider.className = 'aif-ending-divider';
+                divider.textContent = 'Your own cells · run after every workflow in Compare';
+                divider.title = ENDING_NOTE;
+                node.prepend(divider);
+            }
             const stepId = stepIdOf(widget);
             node.classList.toggle('aif-step-linked', stepId !== null && stepId === highlighted);
             if (!stepId)
