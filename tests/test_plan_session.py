@@ -9,6 +9,8 @@ from jupyter_ai_first.plan_session import (
     draft_plan,
     normalize_decisions,
     normalize_steps,
+    normalize_variants,
+    normalize_workflows,
     notebook_context,
     plan_revision_effects,
     revise_plan,
@@ -141,18 +143,19 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(len(decisions), 3)
         self.assertEqual(len({item["id"] for item in decisions}), 3)
 
-    def test_draft_returns_decisions(self):
+    def test_draft_no_longer_returns_decisions(self):
+        # Workflows replace approach questions (piece 3, agreed 12/4).
         planner = FakePlanner({"steps": [step("clean")], "decisions": [self.decision()]})
-        self.assertEqual(len(draft_plan(planner, "analyze")["decisions"]), 1)
+        self.assertEqual(draft_plan(planner, "analyze")["decisions"], [])
 
     def test_scripted_draft_invents_no_decisions(self):
         self.assertEqual(draft_plan(DeterministicProvider(), "build a model workflow")["decisions"], [])
 
-    def test_revision_only_asks_about_steps_it_touched(self):
+    def test_revision_asks_no_decision_questions(self):
         reply = {"steps": [step("clean"), step("score", ["clean"], purpose="New.")], "decisions": [
             self.decision(), self.decision(step_id="score", question="Which score?")]}
         revised = revise_plan(FakePlanner(reply), request="r", steps=self.steps, instruction="change score")
-        self.assertEqual([item["step_id"] for item in revised["decisions"]], ["score"])
+        self.assertEqual(revised["decisions"], [])
 
 
     def test_revision_cannot_drop_a_users_decision(self):
@@ -217,6 +220,91 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(len(context), 1)
         self.assertIn("name", context[0])
         self.assertNotIn("private", context[0])
+
+
+class WorkflowDraftTests(unittest.TestCase):
+    def pool(self):
+        steps = normalize_steps([step("load"), step("clean", ["load"]), step("score", ["clean"])])
+        steps[1]["variants"] = [{"id": "drop", "name": "Drop rows", "description": "Simpler; loses rows."},
+                                {"id": "fill", "name": "Fill with median", "description": "Keeps rows."}]
+        return [{**s, "variants": normalize_variants(s)} for s in steps]
+
+    def test_step_without_variants_gets_one_named_after_it(self):
+        self.assertEqual(normalize_variants(step("load")), [{"id": "main", "name": "Load", "description": ""}])
+
+    def test_unknown_steps_and_variants_are_dropped_or_defaulted(self):
+        flows = normalize_workflows([{"name": "A", "pitch": "p", "picks": {"load": "main", "clean": "nope", "ghost": "x", "score": "main"}}], self.pool())
+        self.assertEqual(flows[0]["picks"], {"load": "main", "clean": "drop", "score": "main"})
+
+    def test_identical_workflows_collapse_and_cap_is_three(self):
+        same = {"name": "A", "pitch": "", "picks": {"load": "main", "clean": "drop", "score": "main"}}
+        self.assertEqual(len(normalize_workflows([same, {**same, "name": "B"}], self.pool())), 1)
+        many = [{"name": str(n), "pitch": "", "picks": {"load": "main", "clean": v}} for n, v in enumerate(["drop", "fill"])]
+        many += [{"name": "c", "pitch": "", "picks": {"load": "main"}}, {"name": "d", "pitch": "", "picks": {"load": "main", "clean": "fill", "score": "main"}}]
+        self.assertLessEqual(len(normalize_workflows(many, self.pool())), 3)
+
+    def test_missing_dependency_is_added(self):
+        flows = normalize_workflows([{"name": "A", "pitch": "", "picks": {"score": "main"}}], self.pool())
+        self.assertEqual(set(flows[0]["picks"]), {"load", "clean", "score"})
+
+    def test_no_usable_workflow_falls_back_to_all_first_variants(self):
+        flows = normalize_workflows("junk", self.pool())
+        self.assertEqual(flows, [{"name": "Workflow 1", "pitch": "", "picks": {"load": "main", "clean": "drop", "score": "main"}}])
+
+    def test_live_draft_returns_workflows_and_no_decisions(self):
+        reply = {"title": "T", "summary": "S", "steps": [step("load"), {**step("clean", ["load"]), "question": "Drop or fill?",
+                 "variants": [{"id": "drop", "name": "Drop rows", "description": "Simpler."}, {"id": "fill", "name": "Fill", "description": "Keeps rows."}]}],
+                 "workflows": [{"name": "Drop", "pitch": "Simpler", "picks": {"load": "main", "clean": "drop"}},
+                               {"name": "Fill", "pitch": "Keeps rows", "picks": {"load": "main", "clean": "fill"}}],
+                 "decisions": [{"step_id": "clean", "question": "q", "options": ["a", "b"]}]}
+        draft = draft_plan(FakePlanner(reply), "analyze")
+        self.assertEqual([w["name"] for w in draft["workflows"]], ["Drop rows", "Fill"])  # named from picks
+        self.assertEqual(draft["steps"][1]["question"], "Drop or fill?")
+        self.assertEqual(draft["decisions"], [])
+
+    def test_steps_no_workflow_uses_are_dropped(self):
+        reply = {"steps": [step("load"), step("extra")], "workflows": [{"name": "A", "pitch": "", "picks": {"load": "main"}}]}
+        self.assertEqual([s["id"] for s in draft_plan(FakePlanner(reply), "analyze")["steps"]], ["load"])
+
+    def test_scripted_draft_offers_one_fixed_alternative(self):
+        draft = draft_plan(DeterministicProvider(), "Build a model workflow")
+        self.assertEqual(len(draft["workflows"]), 2)
+        split = next(s for s in draft["steps"] if s["id"] == "split-data")
+        self.assertEqual(len(split["variants"]), 2)
+
+    def test_revision_keeps_workflows_for_surviving_steps(self):
+        flows = [{"name": "A", "pitch": "", "picks": {"load": "main", "clean": "fill", "score": "main"}}]
+        revised = {"summary": "s", "steps": [step("load"), step("clean", ["load"])]}
+        result = revise_plan(FakePlanner(revised), request="r", steps=self.pool(), instruction="drop score", workflows=flows)
+        # The model left out clean's variants; the previous ones are kept, so the pick survives.
+        self.assertEqual(result["workflows"][0]["picks"], {"load": "main", "clean": "fill"})
+
+    def two_flows(self):
+        return [{"name": "A", "pitch": "", "picks": {"load": "main", "clean": "drop", "score": "main"}},
+                {"name": "B", "pitch": "", "picks": {"load": "main", "clean": "fill", "score": "main"}}]
+
+    def test_live_workflow_labels_come_from_their_picks(self):
+        # A 7B model named the "fill" workflow "Drop rows"; the card must match its picks.
+        reply = {"title": "t", "summary": "s", "steps": [step("load"), step("clean", ["load"])],
+                 "workflows": [{"name": "Drop rows", "pitch": "Loses rows.", "picks": {"load": "main", "clean": "fill"}},
+                               {"name": "Fill", "pitch": "Keeps rows.", "picks": {"load": "main", "clean": "drop"}}]}
+        reply["steps"][1]["variants"] = [{"id": "drop", "name": "Drop rows", "description": "Simpler; loses rows."},
+                                         {"id": "fill", "name": "Fill with median", "description": "Keeps rows."}]
+        flows = draft_plan(FakePlanner(reply), "r")["workflows"]
+        self.assertEqual([(f["name"], f["pitch"]) for f in flows],
+                         [("Fill with median", "Keeps rows."), ("Drop rows", "Simpler; loses rows.")])
+
+    def test_revision_adds_a_new_step_to_every_workflow(self):
+        revised = {"summary": "s", "steps": [step("load"), step("clean", ["load"]), step("score", ["clean"]), step("plot", ["score"])]}
+        result = revise_plan(FakePlanner(revised), request="r", steps=self.pool(), instruction="add plot", workflows=self.two_flows())
+        self.assertEqual([flow["picks"].get("plot") for flow in result["workflows"]], ["main", "main"])
+
+    def test_revision_keeps_variants_the_model_left_out(self):
+        revised = {"summary": "s", "steps": [step("load"), step("clean", ["load"]), step("score", ["clean"])]}
+        result = revise_plan(FakePlanner(revised), request="r", steps=self.pool(), instruction="rename", workflows=self.two_flows())
+        clean = next(s for s in result["steps"] if s["id"] == "clean")
+        self.assertEqual([v["id"] for v in clean["variants"]], ["drop", "fill"])
+        self.assertEqual(len(result["workflows"]), 2)
 
 
 if __name__ == "__main__":

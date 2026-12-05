@@ -82,18 +82,18 @@ export function createImpactWorkspace(host, deps) {
             const updates = new Map(suggestions.filter(item => item.include && item.changed && !item.error).map(item => [item.node.id, item.code]));
             const branches = review.branches.map(branch => branch.id !== REVISION_BRANCH_ID ? branch : {
                 ...branch,
-                label: updates.size ? 'New branch' : branch.label,
+                label: updates.size ? 'New workflow' : branch.label,
                 cells: branch.cells.map(cell => updates.has(String(cell.id)) ? { ...cell, code: updates.get(String(cell.id)) } : cell)
             });
             rows = [];
             comparison.replaceChildren(deps.comparison(branches, [], next => { rows = next; }));
         };
-        const continueButton = button('aif-plan-approve', 'CONTINUE ON CURRENT BRANCH', () => {
+        const continueButton = button('aif-plan-approve', 'APPLY IN THIS WORKFLOW', () => {
             saved = null;
             actions.onContinue(rows);
         });
         const suggestButton = button('aif-plan-apply', 'SUGGEST DOWNSTREAM CELLS', () => void suggest());
-        const createButton = button('aif-plan-apply', 'CREATE NEW BRANCH', () => void createBranch());
+        const createButton = button('aif-plan-apply', 'TRY IN A NEW WORKFLOW', () => void createBranch());
         createButton.hidden = true;
         const keepButton = button('aif-plan-secondary', 'KEEP CURRENT CODE', () => {
             saved = null;
@@ -101,7 +101,7 @@ export function createImpactWorkspace(host, deps) {
         });
         const syncButtons = () => {
             const count = suggestions.filter(item => item.include && item.changed && !item.error).length;
-            createButton.textContent = count ? `CREATE BRANCH WITH ${count} UPDATE${count === 1 ? '' : 'S'}` : 'CREATE BRANCH WITH THIS REVISION';
+            createButton.textContent = count ? `NEW WORKFLOW WITH ${count} UPDATE${count === 1 ? '' : 'S'}` : 'NEW WORKFLOW WITH THIS REVISION';
             createButton.hidden = !suggestions.length && updatable.length > 0;
             [continueButton, keepButton, back, createButton].forEach(item => { item.disabled = busy; });
             suggestButton.disabled = busy;
@@ -184,7 +184,7 @@ export function createImpactWorkspace(host, deps) {
             saved = { key: savedKey, suggestions };
             const updates = suggestions.filter(item => item.changed).length;
             const failed = suggestions.filter(item => item.error).length;
-            setStatus(`${updates} suggested update${updates === 1 ? '' : 's'}${failed ? `, ${failed} could not be generated` : ''}. Review them before creating the branch.`, failed > 0);
+            setStatus(`${updates} suggested update${updates === 1 ? '' : 's'}${failed ? `, ${failed} could not be generated` : ''}. Review them before creating the new workflow.`, failed > 0);
             syncButtons();
             renderComparison();
             suggestionList.scrollIntoView({ block: 'start' });
@@ -192,7 +192,7 @@ export function createImpactWorkspace(host, deps) {
         async function createBranch() {
             busy = true;
             syncButtons();
-            setStatus('Creating the new branch…');
+            setStatus('Creating the new workflow…');
             const updates = Object.fromEntries(suggestions.filter(item => item.include && item.changed && !item.error).map(item => [item.node.id, item.code]));
             const problem = await actions.onBranch(updates, rows);
             if (problem)
@@ -204,21 +204,21 @@ export function createImpactWorkspace(host, deps) {
         }
         const decisions = el('div', 'aif-impact-scroll');
         const currentOption = el('article', 'aif-impact-option');
-        currentOption.append(el('strong', '', 'Continue on current branch'), el('p', 'aif-plan-note', 'Apply this revision here. Later cells keep their code, so rerun and check them.'), continueButton);
+        currentOption.append(el('strong', '', 'Apply in this workflow'), el('p', 'aif-plan-note', 'Use this revision as a new variant in the current workflow. Later cells keep their code, so rerun and check them.'), continueButton);
         const branchOption = el('article', 'aif-impact-option aif-impact-option-primary');
-        branchOption.append(el('strong', '', 'Make a new branch'), el('p', 'aif-plan-note', 'Keep the current branch intact and try this revision with suggested updates to later cells.'));
+        branchOption.append(el('strong', '', 'Try it in a new workflow'), el('p', 'aif-plan-note', 'Keep the current workflow as it is: save a copy and try this revision there, with suggested updates to later cells.'));
         if (!review.cell_managed) {
-            branchOption.append(el('p', 'aif-version-action-note', 'This cell is hand-written, so it is not part of the version tree and cannot start a branch.'));
+            branchOption.append(el('p', 'aif-version-action-note', 'This cell is hand-written, so it is not part of any workflow and cannot start a new one.'));
         }
         else if (!updatable.length) {
-            branchOption.append(el('p', 'aif-version-action-note', 'The affected cells are hand-written, so no updates can be suggested. You can still branch with this revision.'));
+            branchOption.append(el('p', 'aif-version-action-note', 'The affected cells are hand-written, so no updates can be suggested. You can still try this revision in a new workflow.'));
         }
         if (handWritten.length) {
             branchOption.append(el('p', 'aif-version-action-note', `Hand-written cells stay as they are: ${handWritten.map(item => item.title).join(', ')}.`));
         }
         branchOption.append(suggestButton, createButton);
         const keepOption = el('article', 'aif-impact-option');
-        keepOption.append(el('strong', '', 'Keep current code'), el('p', 'aif-plan-note', 'Leave this cell unchanged and save the revision as an alternative in Versions.'), keepButton);
+        keepOption.append(el('strong', '', 'Keep current code'), el('p', 'aif-plan-note', 'Leave this cell unchanged and save the revision as another variant of this step.'), keepButton);
         decisions.append(status, branchOption, currentOption, keepOption);
         const decisionPane = el('section', 'aif-plan-pane');
         decisionPane.append(el('div', 'aif-plan-pane-head', 'YOUR OPTIONS'), decisions);

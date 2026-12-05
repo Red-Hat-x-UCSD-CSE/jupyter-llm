@@ -29,29 +29,43 @@ MAX_PLAN_STEPS = 8
 MAX_CONTEXT_NAMES = 30
 MAX_DECISIONS = 3
 MAX_DECISION_OPTIONS = 4
+MAX_VARIANTS = 3
+MAX_WORKFLOWS = 3
 _DECISION_PREFIX = "User decision ("
 _STEP_FIELDS = ("title", "purpose", "agent_role", "inputs", "outputs", "depends_on")
 _IGNORED_NAMES = frozenset({"In", "Out", "get_ipython", "exit", "quit", "display"})
 
 _PLAN_SHAPE = (
-    '{"title": "short plan title", "summary": "one or two sentences for the user", '
+    '{"title": "short plan title", "summary": "one or two sentences for the user, saying which '
+    'workflow to start with if unsure and why", '
     '"steps": [{"id": "inspect-data", "title": "Inspect the data", "purpose": "what this step '
     'does and why", "agent_role": "Data audit specialist", "depends_on": [], "inputs": ["data"], '
-    '"outputs": ["df"]}], "decisions": [{"step_id": "clean-data", "question": "How should '
-    'missing ages be handled?", "why": "This changes which passengers are analyzed.", '
-    '"options": ["Exclude them", "Fill with the median"]}]}'
+    '"outputs": ["df"]}, {"id": "clean-data", "title": "Handle missing ages", "purpose": "what '
+    'this step does and why", "agent_role": "Data cleaning specialist", "depends_on": '
+    '["inspect-data"], "inputs": ["df"], "outputs": ["clean_df"], "question": "How should missing '
+    'ages be handled?", "variants": [{"id": "drop", "name": "Drop rows missing age", '
+    '"description": "Simpler; loses those rows."}, {"id": "fill", "name": "Fill with the median", '
+    '"description": "Keeps every row; may blur age effects."}]}], '
+    '"workflows": [{"name": "Drop missing ages", "pitch": "Simplest; fewer rows.", "picks": '
+    '{"inspect-data": "main", "clean-data": "drop"}}, {"name": "Fill missing ages", "pitch": '
+    '"Keeps every row; ages are estimated.", "picks": {"inspect-data": "main", "clean-data": "fill"}}]}'
 )
 _PLAN_RULES = (
     "Rules: use the fewest small steps that satisfy the request, at most "
     f"{MAX_PLAN_STEPS}. Never write code. Use only notebook variables listed in the "
     "context or outputs of earlier steps. Never plan to download data or read files. "
     "Each depends_on entry must be the id of an earlier step. Inputs and outputs should "
-    "be Python variable names when possible. List at most "
-    f"{MAX_DECISIONS} decisions: choices a careful analyst could reasonably make differently "
-    "and that would materially change the results, such as handling missing values or "
-    "outliers, or choosing groups to compare. Attach each to the step it affects, with 2 to "
-    f"{MAX_DECISION_OPTIONS} short options and one sentence on why it matters. Use an empty "
-    "list when there are none. Never ask about code style or routine choices."
+    "be Python variable names when possible. Give a step a plain-language 'question' and 2 to "
+    f"{MAX_VARIANTS} 'variants' only when a careful analyst could reasonably choose differently "
+    "and the choice would materially change the results, such as handling missing values or "
+    "outliers, or choosing groups to compare. Each variant's description states its trade-off "
+    "in plain words. A step with no real alternative has no variants; its single variant id is "
+    "'main'. Return 1 or 2 workflows; add a third only if it differs from both in such a choice. "
+    "The first workflow is the one you recommend. Name each workflow after the variants it "
+    "picks and write its pitch from those variants' descriptions, so name, pitch and picks agree; "
+    "never copy the example's wording. "
+    "Picks map every step id in the workflow to a variant id. Every step must appear in at "
+    "least one workflow. Never offer alternatives for code style or routine choices."
 )
 
 
@@ -134,6 +148,126 @@ def diff_steps(
         "changed": changed,
         "reordered": order_changed,
     }
+
+
+def normalize_variants(step: Mapping[str, Any]) -> list[dict[str, str]]:
+    """A step's named ways to do it; a step without alternatives has one, named after it."""
+
+    variants: list[dict[str, str]] = []
+    raw = step.get("variants")
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        variant_id = _slug(str(item.get("id") or "")) or _slug(name)
+        if not name or not variant_id or any(v["id"] == variant_id for v in variants):
+            continue
+        variants.append({"id": variant_id, "name": name, "description": str(item.get("description") or "").strip()})
+        if len(variants) == MAX_VARIANTS:
+            break
+    return variants or [{"id": "main", "name": str(step.get("title") or step.get("id") or "Step"), "description": ""}]
+
+
+def normalize_workflows(raw: Any, steps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Keep workflows that name real steps; unknown variants default, missing dependencies join."""
+
+    by_id = {str(step["id"]): step for step in steps}
+    order = [str(step["id"]) for step in steps]
+    variant_ids = {step_id: [v["id"] for v in step["variants"]] for step_id, step in by_id.items()}
+    workflows: list[dict[str, Any]] = []
+    seen: list[dict[str, str]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, Mapping) or not isinstance(item.get("picks"), Mapping):
+            continue
+        picks: dict[str, str] = {}
+        for step_id, variant_id in item["picks"].items():
+            step_id = _slug(str(step_id))
+            if step_id in by_id:
+                variant_id = _slug(str(variant_id))
+                picks[step_id] = variant_id if variant_id in variant_ids[step_id] else variant_ids[step_id][0]
+        pending = list(picks)
+        while pending:
+            for dependency in by_id[pending.pop()].get("depends_on") or []:
+                if dependency in by_id and dependency not in picks:
+                    picks[dependency] = variant_ids[dependency][0]
+                    pending.append(dependency)
+        if not picks:
+            continue
+        picks = {step_id: picks[step_id] for step_id in order if step_id in picks}
+        if picks in seen:
+            continue
+        seen.append(picks)
+        workflows.append({
+            "name": str(item.get("name") or "").strip() or f"Workflow {len(workflows) + 1}",
+            "pitch": str(item.get("pitch") or "").strip(),
+            "picks": picks,
+        })
+        if len(workflows) == MAX_WORKFLOWS:
+            break
+    return workflows or [{"name": "Workflow 1", "pitch": "", "picks": {step_id: variant_ids[step_id][0] for step_id in order}}]
+
+
+def _with_variants(raw_steps: Any, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """normalize_steps keeps only the contract; carry each raw step's question and variants over."""
+
+    raws = raw_steps if isinstance(raw_steps, list) else []
+    for index, step in enumerate(steps):
+        raw = raws[index] if index < len(raws) and isinstance(raws[index], Mapping) else {}
+        source = {**step, "variants": raw.get("variants", step.get("variants"))}
+        step["question"] = str(raw.get("question") or step.get("question") or "").strip()
+        step["variants"] = normalize_variants(source)
+    return steps
+
+
+def _label_from_picks(workflows: list[dict[str, Any]], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Name each workflow from the variants it picks where the workflows differ.
+
+    Small models often give a workflow the name and pitch of another one; a
+    card that contradicts its own steps misleads, so the label is derived.
+    """
+
+    if len(workflows) < 2:
+        return workflows
+    by_id = {step["id"]: step for step in steps}
+    differing = [step_id for step_id in by_id
+                 if len({workflow["picks"].get(step_id) for workflow in workflows}) > 1]
+    for workflow in workflows:
+        chosen = [variant for step_id in differing if step_id in workflow["picks"]
+                  for variant in by_id[step_id]["variants"] if variant["id"] == workflow["picks"][step_id]]
+        chosen = [variant for variant in chosen if variant["id"] != "main"] or chosen
+        if chosen:
+            workflow["name"] = " + ".join(variant["name"] for variant in chosen)
+            workflow["pitch"] = " ".join(variant["description"] for variant in chosen if variant["description"]) or workflow["pitch"]
+    return workflows
+
+
+def _with_new_steps(workflows: list[dict[str, Any]], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A revised step no workflow picks (usually a step just added) joins every workflow."""
+
+    used = {step_id for workflow in workflows for step_id in workflow["picks"]}
+    for step in steps:
+        if step["id"] not in used:
+            for workflow in workflows:
+                workflow["picks"][step["id"]] = step["variants"][0]["id"]
+    return workflows
+
+
+def scripted_workflows(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The no-model fallback: one fixed alternative, enough for a demo."""
+
+    split = next((step for step in steps if step["id"] == "split-data"), None)
+    if split is None:
+        return normalize_workflows([], steps)
+    split["question"] = "How should the data be split?"
+    split["variants"] = [
+        {"id": "random", "name": "Random 80/20 split", "description": "Simple; class balance can shift."},
+        {"id": "stratified", "name": "Stratified split", "description": "Keeps class balance in both sets."},
+    ]
+    base = {step["id"]: step["variants"][0]["id"] for step in steps}
+    return normalize_workflows([
+        {"name": "Quick baseline", "pitch": "Simplest split; fine for balanced data.", "picks": base},
+        {"name": "Balanced split", "pitch": "Keeps class balance; better when one class is rare.", "picks": {**base, "split-data": "stratified"}},
+    ], steps)
 
 
 def normalize_decisions(raw: Any, steps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -242,23 +376,30 @@ def _ask_for_plan(provider: Any, user_prompt: str) -> tuple[dict[str, Any], list
 def draft_plan(provider: LLMProvider, request: str, context: Sequence[str] = ()) -> dict[str, Any]:
     started = time.perf_counter()
     if isinstance(provider, DeterministicProvider):
-        steps = normalize_steps([asdict(cell) for cell in workflow_for_request(request)])
+        steps = _with_variants([], normalize_steps([asdict(cell) for cell in workflow_for_request(request)]))
+        workflows = scripted_workflows(steps)
         title, summary = "Scripted plan", "This plan is scripted because no live model is configured."
-        decisions: list[dict[str, Any]] = []
+        if len(workflows) > 1:
+            summary += " If you are unsure, start with the first workflow."
     else:
         payload, steps = _ask_for_plan(
             provider,
             f"User request: {request}\nNotebook context: {json.dumps(list(context))}\n"
             f"{_PLAN_RULES}\nReturn JSON in this shape: {_PLAN_SHAPE}",
         )
+        steps = _with_variants(payload.get("steps"), steps)
+        workflows = _label_from_picks(normalize_workflows(payload.get("workflows"), steps), steps)
+        used = {step_id for workflow in workflows for step_id in workflow["picks"]}
+        steps = [step for step in steps if step["id"] in used]
         title = str(payload.get("title") or "Proposed plan")
         summary = str(payload.get("summary") or "Here is a proposed plan to review.")
-        decisions = normalize_decisions(payload.get("decisions"), steps)
     return {
         "title": title,
         "summary": summary,
         "steps": steps,
-        "decisions": decisions,
+        "workflows": workflows,
+        # Workflows replace approach questions; old saved drafts may still carry decisions.
+        "decisions": [],
         "decision_point": default_decision_point(),
         "provider": getattr(provider, "name", "unknown"),
         "model": getattr(provider, "model", "unknown"),
@@ -289,6 +430,7 @@ def revise_plan(
     instruction: str,
     context: Sequence[str] = (),
     cell_keys: Sequence[str] | None = None,
+    workflows: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Propose a revised plan and its diff. The caller decides whether to apply it."""
 
@@ -296,10 +438,14 @@ def revise_plan(
         raise ProviderError("Chat revision needs a live model. Start Jupyter with Ollama configured.")
     current = normalize_steps([dict(step) for step in steps])
     visible = [{key: value for key, value in step.items() if key not in {"code", "reports_to"}} for step in current]
+    for shown, original in zip(visible, steps):
+        if isinstance(original, Mapping) and original.get("variants"):
+            shown["variants"], shown["question"] = original.get("variants"), original.get("question", "")
     payload, revised = _ask_for_plan(
         provider,
         f"Original request: {request}\nNotebook context: {json.dumps(list(context))}\n"
-        f"Current plan: {json.dumps(visible)}\nRequested change: {instruction}\n"
+        f"Current plan: {json.dumps(visible)}\nCurrent workflows: {json.dumps(list(workflows))}\n"
+        f"Requested change: {instruction}\n"
         "Return the complete updated plan. Keep the id and wording of steps the change does not "
         "affect. Keep every 'User decision' line unless the requested change overrides it.\n"
         f"{_PLAN_RULES}\nReturn JSON in this shape: {_PLAN_SHAPE}",
@@ -308,6 +454,16 @@ def revise_plan(
     for step in revised:
         if step["id"] in previous:
             step["purpose"] = _with_user_decisions(previous[step["id"]]["purpose"], step["purpose"])
+    revised = _with_variants(payload.get("steps"), revised)
+    # Small models often return a step without the variants they were shown;
+    # keep the previous ones rather than collapsing the step to one way.
+    spoke = {str(raw.get("id")) for raw in payload.get("steps") or [] if isinstance(raw, Mapping) and raw.get("variants")}
+    before = {str(step.get("id")): step for step in steps if isinstance(step, Mapping)}
+    for step in revised:
+        old = before.get(step["id"])
+        if old and old.get("variants") and step["id"] not in spoke:
+            step["variants"] = normalize_variants({**step, "variants": old["variants"]})
+            step["question"] = step["question"] or str(old.get("question") or "")
     diff = diff_steps(current, revised)
     for step in revised:
         # Generated code stays valid only while the step's contract is unchanged.
@@ -315,13 +471,12 @@ def revise_plan(
             step["code"] = previous[step["id"]]["code"]
         else:
             step["code"] = ""
-    touched = {*diff["added"], *diff["changed"]}
     result = {
         "summary": str(payload.get("summary") or "Here is the proposed change."),
         "steps": revised,
         "diff": diff,
-        # Only ask again about steps this revision actually touched.
-        "decisions": [item for item in normalize_decisions(payload.get("decisions"), revised) if item["step_id"] in touched],
+        "workflows": _label_from_picks(_with_new_steps(normalize_workflows(payload.get("workflows") or list(workflows), revised), revised), revised),
+        "decisions": [],
     }
     if cell_keys is not None:
         result["effects"] = plan_revision_effects(current, revised, cell_keys)
@@ -355,6 +510,7 @@ def revise_plan_in_notebook(request_json: str) -> None:
         instruction=request["instruction"],
         context=notebook_context(_user_namespace()),
         cell_keys=request.get("cell_keys"),
+        workflows=request.get("workflows") or (),
     ))
 
 

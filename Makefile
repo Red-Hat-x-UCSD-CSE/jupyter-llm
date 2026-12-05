@@ -22,6 +22,7 @@ local-build:
 
 test:
 	"$(VENV_BIN)/python" -m pytest -q
+	cd labextension && node --no-warnings test/cellOrder.test.mjs 2>&1 | grep -v "Invalid access"
 
 local:
 	"$(VENV_BIN)/$(JUPYTER)" lab notebooks/ai_first_blank.ipynb

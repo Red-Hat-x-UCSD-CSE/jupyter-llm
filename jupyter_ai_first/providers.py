@@ -11,8 +11,8 @@ import json
 import os
 import time
 import ast
-from dataclasses import dataclass, field
-from typing import Any, Protocol
+from dataclasses import dataclass, field, replace
+from typing import Any, Mapping, Protocol, Sequence
 
 from .branches import BranchExperiment, GeneratedCell, ImplementationBranch
 from .missing_imports import add_missing_imports
@@ -204,7 +204,13 @@ def validate_workflow(
 class LLMProvider(Protocol):
     """Provider contract consumed by the Model."""
 
-    def converse(self, request: str) -> ConversationResponse:
+    def converse(
+        self,
+        request: str,
+        history: Sequence[Mapping[str, str]] = (),
+        context: Sequence[str] = (),
+        may_ask: bool = True,
+    ) -> ConversationResponse:
         ...
 
     def propose(self, request: str) -> LLMProposal:
@@ -390,7 +396,13 @@ class DeterministicProvider:
     name = "deterministic-mock"
     model = "branch-fixture-v1"
 
-    def converse(self, request: str) -> ConversationResponse:
+    def converse(
+        self,
+        request: str,
+        history: Sequence[Mapping[str, str]] = (),
+        context: Sequence[str] = (),
+        may_ask: bool = True,
+    ) -> ConversationResponse:
         """Hold the notebook at conversation until the user authorizes a plan.
 
         This deliberately does not infer a workflow from greetings or vague
@@ -507,7 +519,19 @@ class DeterministicProvider:
     ) -> GeneratedCell:
         """Keep the deterministic control condition structurally local."""
 
-        return cell
+        if cell.code:
+            return cell
+        # A step restored from a saved workflow has no code: use the scripted code,
+        # and the one scripted alternative (a stratified split) when it is the approach.
+        if cell.id == "split-data" and "Approach: Stratified split" in cell.purpose:
+            return replace(cell, code=(
+                "from sklearn.model_selection import train_test_split\n\n"
+                "X_train, X_test, y_train, y_test = train_test_split(\n"
+                "    X, y, test_size=0.2, random_state=42, stratify=y\n"
+                ")"
+            ))
+        scripted = next((item for item in default_workflow() if item.id == cell.id), None)
+        return replace(cell, code=scripted.code) if scripted else cell
 
     def refine_cell(
         self,
@@ -597,7 +621,13 @@ class OpenAICompatibleProvider:
             options.pop("response_format", None)
             return self.client.chat.completions.create(**options)
 
-    def converse(self, request: str) -> ConversationResponse:
+    def converse(
+        self,
+        request: str,
+        history: Sequence[Mapping[str, str]] = (),
+        context: Sequence[str] = (),
+        may_ask: bool = True,
+    ) -> ConversationResponse:
         """Ask the supervisory model for a non-mutating conversational turn."""
 
         started = time.perf_counter()
@@ -614,15 +644,30 @@ class OpenAICompatibleProvider:
                         "When the user asks to build, create, train, or implement a "
                         "pipeline, workflow, model, or data-training step, you MUST "
                         "return kind='plan', requires_confirmation=true, and a plan "
-                        "for exactly the next cell. Do not answer that request as a "
+                        "request, unless a clarifying question below is needed first. Do not answer that request as a "
                         "general explanation or a completed multi-step workflow. "
                         "After confirmation, create only that cell and wait for the "
                         "user before proposing the next one. "
                         "Never invent a complete workflow, libraries, files, or data. "
                         "Return only JSON with kind (conversation, clarification, or plan), "
-                        "message, question, requires_confirmation, and plan."
+                        "message, question, requires_confirmation, and plan. "
+                        f"Notebook variables: {', '.join(context) or 'none'}. "
+                        "Before a plan, if the goal or a key data fact (for example which column "
+                        "is the outcome, or which dataset) cannot be inferred from the conversation "
+                        "or the notebook variables and would change the plan, return "
+                        "kind='clarification' with one question that states the default you will "
+                        "use if the user does not say (for example: I'll treat survived as the "
+                        "outcome; say if you meant another column). The question starts with "
+                        "'I'll' and names the default. Ask one question at a time. Never ask the "
+                        "user to choose a method (mean or median, drop or fill missing values, keep "
+                        "or remove outliers, which model): the plan offers those as alternative "
+                        "workflows, so for a method choice return kind='plan' with "
+                        "requires_confirmation true. If the user describes the data in the request "
+                        "(for example a hardcoded list), do not ask about it."
+                        + ("" if may_ask else " Do not ask any more questions; use your stated defaults and return kind='plan'.")
                     ),
                 },
+                *[{"role": "assistant" if item.get("role") == "assistant" else "user", "content": str(item.get("content") or "")} for item in history],
                 {"role": "user", "content": request},
             ],
             structured=True,
@@ -631,6 +676,9 @@ class OpenAICompatibleProvider:
         kind = str(payload.get("kind") or "clarification")
         if kind not in {"conversation", "clarification", "plan"}:
             kind = "clarification"
+        if kind == "clarification" and not may_ask:
+            # Out of questions: plan with the defaults already stated.
+            kind, payload["requires_confirmation"] = "plan", True
         raw_plan = payload.get("plan")
         plan = raw_plan if isinstance(raw_plan, dict) else {}
         return ConversationResponse(

@@ -1376,3 +1376,133 @@ hovering a step highlights and scrolls to its cell.
   "Global supervisor:" prefixes are gone from status messages (the agent is
   called the High-level planner in handoff messages). Caps buttons unchanged:
   that is app-wide style, to raise with the team.
+
+## 2026-12-03/04 — Stories and variants replace the version tree
+
+### Decision
+Prof. Coblenz saw the 12/3 demo: versioning and branching ("Branch 3 · v6")
+were too confusing. He drew the model as a DAG: steps, each with variants, and
+a run is one path through them (V1 = A, B, D; V2 = A, C, E). He also asked for
+a clear notional machine, for variants to come from the AI inside a cell
+(Fiona's option cards), for variants with different code never to share a
+letter, and for the planner to offer several workflows up front.
+
+The new model, worked out with a clickable mockup
+(https://claude.ai/artifact/LTfbeU9DpH4Afu5mBqhziY):
+- **Steps** are the plan. **Variants** are named ways to do one step ("Drop
+  missing rows"), and their code never changes once written: any change makes
+  a new variant, so different code never shares a name. A **story** picks one
+  variant per step and has only its own steps.
+- The story you are on changes when you change it (adding step 4 while on V1
+  edits V1; no V3 appears). "Save as new story" is the only way to branch.
+- No history beyond Undo (20 steps). Trade-off accepted: going back to "V1 as
+  it was yesterday" needs a saved copy.
+- Notebooks with the old version tree are converted: the current version
+  becomes V1, letters become named variants, branch history is dropped.
+
+This entry covers piece 1 of 4 (stories store + Sequence panel). Still to do:
+planner + Sequence on one page without tabs, 2–3 workflows up front, variants
+from the cell AI. Spec: docs/superpowers/specs/2026-12-03-stories-and-variants-design.md.
+
+### Verification
+- `make test`: 165 passed (61 new stories tests; 46 version-tree tests removed
+  with version_tree.py).
+- Browser, scripted planner, scratch copy (checklist:
+  ~/Downloads/ersp/test-script-stories.md): approve plan → "V1 · Scripted plan";
+  edit + run twice → one "Inspect the current data (edited)"; pick original →
+  code restored; Save as new story → V2, pick edit in V2, switch to V1 →
+  original; Undo; reload keeps story and picks; the demo notebook (old tree,
+  "Branch 5 · v11") opened as "V1 · Student Scores Workflow" with its old
+  "My copy" approaches as variants and a conversion notice.
+
+### Limitations and open questions
+- Undo is global, not per story: after switching to V1, Undo reverts V2's last
+  change and switches back to V2. Should switching be undoable, or Undo be per
+  story?
+- Long variant names: only the picked chip fits; other variants scroll out of
+  view to the right.
+- A planner review's "new branch" now saves variants in the current story; to
+  keep the old setup the user must Save as new story first.
+- Final review (fresh reviewer) found two ways to lose work, now fixed: Undo
+  after switching stories reverted the other story's change (switching is now
+  its own Undo step), and typing a new prompt replaced all stories before the
+  plan was approved (now only on approval; cancelling keeps everything). Also
+  fixed: Undo keeps an unsaved edit first, re-picked edits no longer change in
+  place, plan revisions keep copied cells, and review buttons say "story"
+  instead of "branch" ("Try in a new story" now really saves a copy first).
+  172 tests pass.
+
+## 2026-12-04 — Workflows, a permanent Steps panel, variant list
+
+- Renamed "story" to **workflow** (W1, W2…) in everything the user sees: it is
+  Coblenz's word ("2–3 complete workflows") and "version" implied the old
+  time-travel model. Internal names (aif_stories, stories.py) are unchanged.
+- The Sequence panel is now **Steps**, always beside the notebook (no Hide, no
+  Sequence tab), matching the planner's word for its parts.
+- Variants: the sideways-scrolling chip line hid alternatives. Now the variant
+  in use shows with its description; "▾ N other ways" lists every alternative
+  one per line with a code preview, "Use this", "Remove", and which other
+  workflows use it ("also in W1"). Long names wrap.
+- Later (Coblenz): per-variant edit history so edits between "(edited)"
+  variants aren't lost. Noted in the spec; not started.
+- 174 tests pass; checked in the browser on a scratch copy.
+- Later 12/4: the prompt box above the notebook is gone. Questions are asked
+  in the High-level planner tab's chat: a notebook with no plan opens there,
+  and NEW PLAN starts over. The two tabs (High-level planner, Notebook) now
+  look like the Undo/Save buttons; the Notebook tab shows the cells with the
+  Steps panel beside them. Old notebooks with V1/V2 open as W1/W2.
+
+## 2026-12-04 — Workflows up front (piece 3)
+
+- The planner now offers 1–2 whole **workflows** (a third only if it can say
+  why) instead of asking decision questions. Each step lists its variants
+  ("Random 80/20 split" / "Stratified split"); each workflow picks one per step
+  and has a pitch that states the trade-off. Decision questions are gone: the
+  question a step's variants answer is shown as a "Choice:" line on the card.
+- Planner page: one card per workflow (first is "✓ recommended"); the graph
+  lists each step's variants with the selected workflow's in bold, and dims
+  steps that workflow skips. Approve reads "BUILD W1 · CREATE 4 CELLS".
+- Approving builds only the chosen workflow. The others appear in the Steps
+  panel picker as "(not built)" with a BUILD button that writes only the
+  missing cells; steps shared with a built workflow are reused, not rewritten.
+  The picker shows each workflow's last result.
+- Ask-back for beginners: when the goal or data is unclear the planner asks
+  one question that states a default, at most twice, then plans with the
+  defaults. Answers are folded into the request the planner drafts from.
+  Not checked in the browser (needs a live model); covered by unit tests.
+- Bug found in the browser: inserting a new cell at the end and moving it into
+  place blanked or duplicated cells in JupyterLab's shared model. New cells are
+  now inserted directly at their final position.
+- 199 tests pass; checked in the browser on a scratch copy (scripted model).
+- Later 12/4: a fresh notebook opens on the original global prompt box again;
+  once the first plan arrives the planner page takes over and the box is gone
+  for good. Clicking a step in the Steps panel shows one line (first sentence,
+  ≤120 chars) of what it does; hover for the full purpose.
+- Later 12/4 (demo prep, live qwen2.5-coder:7b): the old demo request listed fixed steps, so
+  the planner had no choice to offer (one workflow, by design). A request with a real method
+  question ("mean or median, since Eli's 20 is an outlier") gives two workflows every time.
+  Three fixes from live runs: (1) a request that already describes the workflow is planned,
+  not questioned — the 7B model asked "mean or median?" instead of offering both; ask-back
+  stays for vague requests. (2) The 7B model attached the wrong name/pitch to workflows
+  ("Drop outliers" on the mean workflow), so card names and pitches are now built from the
+  variants each workflow picks. (3) The ask-back prompt makes questions start with the
+  default ("I'll…"). Demo script: ~/Downloads/ersp/demo-script.md (top section).
+- Later 12/4: "Save as new workflow" no longer piles up identical copies. The first copy is
+  allowed (that is how an experiment starts), but saving again from a workflow that matches
+  another one exactly is refused: "W3 is the same as W1. Change a step first, or switch to
+  W1." Redo was considered and held off (Undo only, per spec).
+- Later 12/4: "+ Try another way" in the Steps panel now opens that step's cell AI ("Ask LLM
+  about cell", Fiona's flow) with a hint to describe the other way; an applied revision is
+  saved as a new way of the step. The panel's own add form (Ask AI to write it / Start from
+  the current code) is gone: it duplicated the cell AI and hid behind two clicks.
+  Coordination with Fiona on the cell AI's option cards is next.
+- Later 12/4: edits fork only when needed. Editing your own "(edited)" variant changes it in
+  place, even after moving on, as long as no other workflow uses it. Editing planner/AI code,
+  or a variant another workflow uses, still makes a new variant. This stops "(edited) 2, 3, …"
+  piling up; the cost is that earlier states of your own edit are kept only through Undo
+  (Coblenz's per-variant history would cover that later).
+- Cell AI revisions are always saved as a new variant, named after the request ("Use the
+  median"), whether applied directly or from the planner review. Checked live with
+  qwen2.5-coder:7b: both paths add a variant and keep the planner's variants. The review's
+  RUN SIDE BY SIDE still compares downstream results in temporary kernels (73.0 vs 70.0).
+  UI says "variant" instead of "way" ("+ New variant", "▾ 2 other variants").

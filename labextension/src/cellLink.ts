@@ -11,11 +11,9 @@ function stepIdOf(widget: any): string | null {
   return aif?.id && !aif.branch ? String(aif.id) : null;
 }
 
+// Only the step's number and name: the Steps panel already says what it uses and makes.
 export function headerText(step: PlanStep, index: number): string {
-  const inputs = (step.inputs || []).join(', ');
-  const outputs = (step.outputs || []).join(', ');
-  const flow = [inputs && `uses ${inputs}`, outputs && `makes ${outputs}`].filter(Boolean).join(' · ');
-  return `${stepNumber(index)} ${step.title}${flow ? ` · ${flow}` : ''}`;
+  return `${stepNumber(index)} ${step.title}`;
 }
 
 export function linkCellsToSteps(

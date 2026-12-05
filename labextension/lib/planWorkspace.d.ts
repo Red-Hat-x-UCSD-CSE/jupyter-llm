@@ -9,6 +9,24 @@ export type PlanStep = {
     inputs: string[];
     outputs: string[];
     reports_to: string;
+    variants?: PlanVariant[];
+    question?: string;
+    approach?: string;
+};
+export type PlanVariant = {
+    id: string;
+    name: string;
+    description: string;
+};
+export type PlanWorkflow = {
+    name: string;
+    pitch: string;
+    picks: Record<string, string>;
+};
+export type WorkflowChoice = {
+    pool: PlanStep[];
+    workflows: PlanWorkflow[];
+    chosen: number;
 };
 export type DecisionPoint = {
     title: string;
@@ -40,6 +58,7 @@ export type PlanDraft = {
     title: string;
     summary: string;
     steps: PlanStep[];
+    workflows?: PlanWorkflow[];
     decisions?: PlanDecision[];
     decision_point: DecisionPoint;
     provider: string;
@@ -59,16 +78,19 @@ export type PlanOverview = {
 export declare const STATUS_LABELS: Record<StepStatus, string>;
 type KernelCall = (entryPoint: string, request: unknown, purpose: string, timeoutMs: number) => Promise<any>;
 export declare function createPlanWorkspace(host: HTMLElement, call: KernelCall, callbacks: {
-    onApprove: (steps: PlanStep[], mode: PlanMode, decisionPoint: DecisionPoint) => void;
+    onApprove: (steps: PlanStep[], mode: PlanMode, decisionPoint: DecisionPoint, choice?: WorkflowChoice) => void;
     onCancel: () => void;
     onActivity: (message: string) => void;
     onPlanChange: (steps: PlanStep[], label: string, decisions: PlanDecision[]) => void;
     onApplyApproved: (revision: ApprovedRevision, newBranch: boolean) => Promise<string | null>;
+    onAsk: (text: string, fresh: boolean) => Promise<void>;
 }): {
     open: (request: string, draft: PlanDraft, top: number) => void;
     showOverview: (request: string, title: string, steps: PlanStep[], view: PlanOverview, top: number, note?: string) => void;
     refreshOverview: (view: PlanOverview) => void;
     reopen: (top: number) => boolean;
+    start: (top: number) => void;
+    reply: (text: string, isError?: boolean) => void;
     hide: () => void;
     isOpen: () => boolean;
 };

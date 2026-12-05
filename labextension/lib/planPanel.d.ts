@@ -1,20 +1,24 @@
 import { PlanStep } from './planWorkspace';
 import { StepStatus } from './planStatus';
-import { AlternativeSource, StepState, WarningSource } from './versioning';
+import { StepState, VariantSource, WarningSource } from './stories';
 export type PlanPanelDeps = {
     host: HTMLElement;
     steps: () => PlanStep[];
     statuses: () => Record<string, StepStatus>;
-    versions: {
+    stories: {
         stepState: () => StepState;
-        addAlternative: (stepId: string, code: string, label: string, source: AlternativeSource) => Promise<string | null>;
-        chooseAlternative: (stepId: string, letter: string) => Promise<string | null>;
-        removeAlternative: (stepId: string, letter: string) => Promise<string | null>;
+        variantCode: (stepId: string, variantId: string) => string | null;
+        addVariant: (stepId: string, code: string, name: string, source: VariantSource) => Promise<string | null>;
+        pick: (stepId: string, variantId: string) => Promise<string | null>;
+        removeVariant: (stepId: string, variantId: string) => Promise<string | null>;
+        switchStory: (storyId: string) => Promise<string | null>;
+        renameStory: (storyId: string, name: string) => Promise<string | null>;
     };
     rerunFrom: (stepId: string) => Promise<void>;
+    buildWorkflow: () => Promise<void>;
     checkDownstream: (stepId: string, source: WarningSource) => Promise<void>;
     goToCell: (stepId: string) => void;
-    askForApproach: (stepId: string) => Promise<string>;
+    tryAnotherWay: (stepId: string) => void;
     currentCode: (stepId: string) => string | null;
     onHover: (stepId: string | null) => void;
     onActivity: (message: string) => void;

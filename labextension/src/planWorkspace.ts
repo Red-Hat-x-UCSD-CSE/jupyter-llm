@@ -14,7 +14,16 @@ export type PlanStep = {
   inputs: string[];
   outputs: string[];
   reports_to: string;
+  // Workflows up front: a step's named ways to do it, the question they answer,
+  // and (for cell generation) the chosen variant's approach.
+  variants?: PlanVariant[];
+  question?: string;
+  approach?: string;
 };
+
+export type PlanVariant = { id: string; name: string; description: string };
+export type PlanWorkflow = { name: string; pitch: string; picks: Record<string, string> };
+export type WorkflowChoice = { pool: PlanStep[]; workflows: PlanWorkflow[]; chosen: number };
 
 export type DecisionPoint = { title: string; description: string; action: string };
 
@@ -37,6 +46,7 @@ export type PlanDraft = {
   title: string;
   summary: string;
   steps: PlanStep[];
+  workflows?: PlanWorkflow[];
   decisions?: PlanDecision[];
   decision_point: DecisionPoint;
   provider: string;
@@ -63,7 +73,7 @@ export const STATUS_LABELS: Record<StepStatus, string> = {
 };
 
 type PlanDiff = { added: string[]; removed: string[]; changed: Record<string, string[]>; reordered: boolean };
-type PendingRevision = { steps: PlanStep[]; diff: PlanDiff; summary: string; decisions: PlanDecision[]; instruction: string; effects?: PlanEffects };
+type PendingRevision = { steps: PlanStep[]; diff: PlanDiff; summary: string; decisions: PlanDecision[]; instruction: string; effects?: PlanEffects; workflows?: PlanWorkflow[] };
 type KernelCall = (entryPoint: string, request: unknown, purpose: string, timeoutMs: number) => Promise<any>;
 
 const PLAN_TIMEOUT_MS = 180000;
@@ -118,18 +128,22 @@ export function createPlanWorkspace(
   host: HTMLElement,
   call: KernelCall,
   callbacks: {
-    onApprove: (steps: PlanStep[], mode: PlanMode, decisionPoint: DecisionPoint) => void;
+    onApprove: (steps: PlanStep[], mode: PlanMode, decisionPoint: DecisionPoint, choice?: WorkflowChoice) => void;
     onCancel: () => void;
     onActivity: (message: string) => void;
     onPlanChange: (steps: PlanStep[], label: string, decisions: PlanDecision[]) => void;
     // Returns an error message, or null once the notebook is updated.
     onApplyApproved: (revision: ApprovedRevision, newBranch: boolean) => Promise<string | null>;
+    // A question asked before there is a plan (or for a new plan): the planner answers or drafts one.
+    onAsk: (text: string, fresh: boolean) => Promise<void>;
   }
 ): {
   open: (request: string, draft: PlanDraft, top: number) => void;
   showOverview: (request: string, title: string, steps: PlanStep[], view: PlanOverview, top: number, note?: string) => void;
   refreshOverview: (view: PlanOverview) => void;
   reopen: (top: number) => boolean;
+  start: (top: number) => void;
+  reply: (text: string, isError?: boolean) => void;
   hide: () => void;
   isOpen: () => boolean;
 } {
@@ -151,11 +165,13 @@ export function createPlanWorkspace(
     if (overview) overview.onCreateNext();
     else void approvePlan();
   });
+  const newPlan = button('aif-plan-secondary', 'NEW PLAN', () => start(lastTop));
+  newPlan.title = 'Ask for a different plan. Nothing changes until you approve it; approving replaces the current workflows, and Undo brings them back.';
   const modeLabel = el('span', 'aif-plan-kicker', 'PLAN MODE');
   const header = el('header', 'aif-plan-header');
   const heading = el('div', 'aif-plan-heading');
   heading.append(el('span', 'aif-plan-kicker', 'HIGH-LEVEL PLANNER'), title);
-  header.append(heading, source, el('span', 'aif-plan-spacer'), modeLabel, modes, cancel, approve);
+  header.append(heading, source, el('span', 'aif-plan-spacer'), newPlan, modeLabel, modes, cancel, approve);
 
   const chat = el('div', 'aif-plan-chat');
   const composer = el('form', 'aif-plan-composer');
@@ -183,7 +199,9 @@ export function createPlanWorkspace(
 
   const columns = el('div', 'aif-plan-columns');
   columns.append(chatPane, graphPane, inspectorPane);
-  node.append(header, columns);
+  // Workflow cards: shown only when the planner offers more than one workflow.
+  const flowsRow = el('div', 'aif-flow-cards');
+  node.append(header, flowsRow, columns);
   host.append(node);
 
   let request = '';
@@ -195,6 +213,23 @@ export function createPlanWorkspace(
   let busy = false;
   let overview: PlanOverview | null = null;
   let decisions: PlanDecision[] = [];
+  // No plan yet: the chat box asks the planner instead of revising a plan.
+  let starting = false;
+  let lastTop = 0;
+  let askedSinceStart = false;
+  let workflows: PlanWorkflow[] = [];
+  let selectedFlow = 0;
+
+  const variantsOf = (step: PlanStep): PlanVariant[] => step.variants?.length ? step.variants : [{ id: 'main', name: step.title, description: '' }];
+  const offering = (): boolean => !overview && !starting && workflows.length > 1;
+  const flowSteps = (index: number): PlanStep[] => {
+    const picks = workflows[index]?.picks;
+    return picks ? steps.filter(step => step.id in picks) : steps;
+  };
+  const pickedVariant = (step: PlanStep, index: number): PlanVariant => {
+    const options = variantsOf(step);
+    return options.find(option => option.id === workflows[index]?.picks[step.id]) || options[0];
+  };
 
   const say = (text: string, kind: 'ai' | 'user' | 'error' = 'ai'): HTMLElement => {
     const item = el('div', `aif-plan-message aif-plan-message-${kind}`, text);
@@ -207,18 +242,24 @@ export function createPlanWorkspace(
     const openDecisions = overview ? 0 : decisions.filter(item => !item.answer && !item.skipped).length;
     modeNext.classList.toggle('aif-plan-mode-on', mode === 'next');
     modeFull.classList.toggle('aif-plan-mode-on', mode === 'full');
-    modeLabel.hidden = Boolean(overview);
-    modes.hidden = Boolean(overview);
-    addStep.hidden = Boolean(overview);
-    const placeholder = overview ? 'Ask for a change to this approved plan…' : 'Ask for a change to this plan…';
+    modeLabel.hidden = Boolean(overview) || starting;
+    modes.hidden = Boolean(overview) || starting;
+    addStep.hidden = Boolean(overview) || starting;
+    newPlan.hidden = starting;
+    newPlan.disabled = busy || Boolean(pending);
+    const placeholder = starting
+      ? 'What would you like to understand or build?'
+      : overview ? 'Ask for a change to this approved plan…' : 'Ask for a change to this plan…';
     message.placeholder = placeholder;
     message.setAttribute('aria-label', placeholder);
-    approve.hidden = Boolean(overview) && !overview?.nextTitle;
+    approve.hidden = starting || (Boolean(overview) && !overview?.nextTitle);
     approve.textContent = overview
       ? `CREATE NEXT CELL · ${overview.nextTitle || ''}`
       : openDecisions
         ? `ANSWER ${openDecisions} DECISION${openDecisions === 1 ? '' : 'S'}`
-        : mode === 'next' ? 'APPROVE · CREATE FIRST CELL' : `APPROVE · CREATE ${steps.length} CELLS`;
+        : workflows.length
+          ? (mode === 'next' ? `BUILD W${selectedFlow + 1} · CREATE FIRST CELL` : `BUILD W${selectedFlow + 1} · CREATE ${flowSteps(selectedFlow).length} CELLS`)
+          : mode === 'next' ? 'APPROVE · CREATE FIRST CELL' : `APPROVE · CREATE ${steps.length} CELLS`;
     approve.disabled = busy || Boolean(pending) || !steps.length || (!overview && openDecisions > 0);
     if (overview) {
       const total = steps.length;
@@ -265,6 +306,10 @@ export function createPlanWorkspace(
   };
 
   const renderGraph = (): void => {
+    if (starting) {
+      graph.replaceChildren(el('p', 'aif-plan-note', 'The plan\'s steps appear here once the planner drafts them.'));
+      return;
+    }
     const shown = pending ? pending.steps : steps;
     const removed = pending ? steps.filter(step => pending?.diff.removed.includes(step.id)) : [];
     const canvas = el('div', 'aif-plan-canvas');
@@ -301,6 +346,16 @@ export function createPlanWorkspace(
           el('span', 'aif-plan-card-io', `needs ${needs}  ·  gives ${gives}`),
           el('span', 'aif-plan-card-agent', step.agent_role)
         );
+        if (offering()) {
+          const options = variantsOf(step);
+          if (options.length > 1) {
+            const list = el('span', 'aif-plan-card-variants');
+            const chosenId = workflows[selectedFlow]?.picks[step.id];
+            options.forEach(option => list.append(el(option.id === chosenId ? 'strong' : 'span', '', option.name)));
+            card.append(list);
+          }
+          if (!(step.id in (workflows[selectedFlow]?.picks || {}))) card.classList.add('aif-plan-node-off');
+        }
         rowNode.append(card);
       });
       canvas.append(rowNode);
@@ -370,6 +425,7 @@ export function createPlanWorkspace(
     const remove = button('aif-plan-danger', 'REMOVE STEP', () => {
       steps = steps.filter(item => item.id !== step.id);
       steps.forEach(item => { item.depends_on = item.depends_on.filter(id => id !== step.id); });
+      workflows.forEach(workflow => { delete workflow.picks[step.id]; });
       decisions = decisions.filter(item => item.step_id !== step.id);
       selectedId = steps[0]?.id || null;
       renderAll();
@@ -414,7 +470,35 @@ export function createPlanWorkspace(
     });
   };
 
+  const renderFlows = (): void => {
+    flowsRow.replaceChildren();
+    flowsRow.hidden = !offering();
+    if (flowsRow.hidden) return;
+    workflows.forEach((workflow, index) => {
+      const card = button(`aif-flow-card${index === selectedFlow ? ' aif-flow-card-on' : ''}`, '', () => {
+        selectedFlow = index;
+        renderAll();
+      });
+      card.setAttribute('aria-pressed', String(index === selectedFlow));
+      const head = el('div', 'aif-flow-card-head');
+      head.append(el('strong', '', `W${index + 1} · ${workflow.name}`));
+      if (index === 0) head.append(el('span', 'aif-flow-card-tag', '✓ recommended'));
+      card.append(head);
+      if (workflow.pitch) card.append(el('p', 'aif-flow-card-pitch', workflow.pitch));
+      const chosen = flowSteps(index);
+      card.append(el('p', 'aif-flow-card-path', chosen.map(step => pickedVariant(step, index).name).join(' → ')));
+      chosen.filter(step => variantsOf(step).length > 1).forEach(step => {
+        const variant = pickedVariant(step, index);
+        const line = el('p', 'aif-flow-card-choice');
+        line.append(el('span', 'aif-plan-kicker', 'CHOICE'), document.createTextNode(` ${step.question || step.title}  ${variant.name}.${variant.description ? ` ${variant.description}` : ''}`));
+        card.append(line);
+      });
+      flowsRow.append(card);
+    });
+  };
+
   const renderAll = (): void => {
+    renderFlows();
     syncControls();
     renderGraph();
     renderInspector();
@@ -437,6 +521,8 @@ export function createPlanWorkspace(
       reports_to: 'global-supervisor'
     };
     steps = [...steps, step];
+    // A new step joins every workflow.
+    workflows.forEach(workflow => { workflow.picks[step.id] = 'main'; });
     selectedId = step.id;
     renderAll();
     callbacks.onPlanChange(steps, 'Added a step', decisions);
@@ -488,6 +574,10 @@ export function createPlanWorkspace(
       const known = new Set(decisions.map(item => item.id));
       decisions = [...decisions.filter(item => remaining.has(item.step_id)), ...revision.decisions.filter(item => !known.has(item.id))];
       steps = withDecisionAnswers(revision.steps, decisions);
+      if (revision.workflows?.length) {
+        workflows = revision.workflows;
+        selectedFlow = Math.min(selectedFlow, workflows.length - 1);
+      }
       if (!steps.some(step => step.id === selectedId)) selectedId = steps[0]?.id || null;
       callbacks.onActivity('Plan revision applied.');
       finish('APPLIED');
@@ -495,8 +585,8 @@ export function createPlanWorkspace(
     });
     if (revision.effects) {
       actions.append(
-        button('aif-plan-apply', 'APPLY AS NEW BRANCH', () => void applyToCells(true)),
-        button('aif-plan-secondary', 'APPLY ON THIS BRANCH', () => void applyToCells(false))
+        button('aif-plan-apply', 'APPLY IN A NEW WORKFLOW', () => void applyToCells(true)),
+        button('aif-plan-secondary', 'APPLY IN THIS WORKFLOW', () => void applyToCells(false))
       );
     } else {
       actions.append(applyDraft);
@@ -518,7 +608,25 @@ export function createPlanWorkspace(
     renderAll();
   };
 
+  const ask = async (): Promise<void> => {
+    const text = message.value.trim();
+    if (!text || busy) return;
+    message.value = '';
+    say(text, 'user');
+    const thinking = say('Thinking about the notebook…');
+    setBusy(true);
+    try {
+      await callbacks.onAsk(text, !askedSinceStart);
+      askedSinceStart = true;
+    } finally {
+      thinking.remove();
+      busy = false;
+      if (!node.hidden) renderAll();
+    }
+  };
+
   const revise = async (): Promise<void> => {
+    if (starting) return ask();
     const instruction = message.value.trim();
     if (!instruction || busy || pending) return;
     message.value = '';
@@ -526,7 +634,7 @@ export function createPlanWorkspace(
     const thinking = say('Reassessing the plan…');
     setBusy(true);
     try {
-      const payload = overview ? { request, steps, instruction, cell_keys: overview.cellKeys } : { request, steps, instruction };
+      const payload = overview ? { request, steps, instruction, cell_keys: overview.cellKeys } : { request, steps, instruction, workflows };
       const result = await call('revise_plan_in_notebook', payload, 'plan revision', PLAN_TIMEOUT_MS);
       thinking.remove();
       const diff = result.diff as PlanDiff;
@@ -541,7 +649,8 @@ export function createPlanWorkspace(
         summary: String(result.summary),
         decisions: (result.decisions || []) as PlanDecision[],
         instruction,
-        effects: result.effects as PlanEffects | undefined
+        effects: result.effects as PlanEffects | undefined,
+        workflows: (result.workflows || undefined) as PlanWorkflow[] | undefined
       });
     } catch (error) {
       thinking.remove();
@@ -561,7 +670,24 @@ export function createPlanWorkspace(
         return;
       }
       hide();
-      callbacks.onApprove(result.steps as PlanStep[], mode, draft.decision_point);
+      // Validation returns plain contracts; carry each step's variants and question back.
+      const local = new Map(steps.map(step => [step.id, step]));
+      const pool = (result.steps as PlanStep[]).map(step => ({
+        ...step,
+        question: local.get(step.id)?.question || '',
+        variants: variantsOf(local.get(step.id) || step).map(option => (variantsOf(local.get(step.id) || step).length === 1 ? { ...option, name: step.title } : option))
+      }));
+      if (!workflows.length) {
+        callbacks.onApprove(pool, mode, draft.decision_point);
+        return;
+      }
+      const picks = workflows[selectedFlow].picks;
+      const chosen = pool.filter(step => step.id in picks).map(step => {
+        const options = step.variants || [];
+        const variant = options.find(option => option.id === picks[step.id]) || options[0];
+        return options.length > 1 && variant ? { ...step, approach: `${variant.name}: ${variant.description}` } : step;
+      });
+      callbacks.onApprove(chosen, mode, draft.decision_point, { pool, workflows, chosen: selectedFlow });
     } catch (error) {
       say(`The plan was not approved. ${error instanceof Error ? error.message : 'Validation failed.'}`, 'error');
     } finally {
@@ -586,7 +712,35 @@ export function createPlanWorkspace(
     node.hidden = true;
   }
 
+  // An empty planner page: the place to ask the first question, or for a new plan.
+  function start(top: number): void {
+    starting = true;
+    askedSinceStart = false;
+    workflows = [];
+    lastTop = top;
+    overview = null;
+    draft = null;
+    steps = [];
+    decisions = [];
+    selectedId = null;
+    pending = null;
+    busy = false;
+    title.textContent = 'New plan';
+    source.textContent = '';
+    source.classList.remove('aif-plan-source-live');
+    chat.replaceChildren();
+    say('What would you like to understand or build? Describe your data and your goal. I will answer, or draft a plan of steps for you to review before any cell is created.');
+    node.style.top = `${top}px`;
+    node.hidden = false;
+    renderAll();
+    message.focus();
+  }
+
   const open = (nextRequest: string, nextDraft: PlanDraft, top: number): void => {
+    starting = false;
+    workflows = (nextDraft.workflows || []).map(workflow => ({ ...workflow, picks: { ...workflow.picks } }));
+    selectedFlow = 0;
+    lastTop = top;
     overview = null;
     request = nextRequest;
     draft = nextDraft;
@@ -617,6 +771,9 @@ export function createPlanWorkspace(
       renderAll();
       return;
     }
+    starting = false;
+    workflows = [];
+    lastTop = top;
     overview = view;
     draft = null;
     decisions = [];
@@ -645,12 +802,13 @@ export function createPlanWorkspace(
 
   // Returns to a draft the user closed, including any unapplied chat proposal.
   const reopen = (top: number): boolean => {
-    if (!draft || overview) return false;
+    if ((!draft || overview) && !starting) return false;
+    lastTop = top;
     node.style.top = `${top}px`;
     node.hidden = false;
     renderAll();
     return true;
   };
 
-  return { open, showOverview, refreshOverview, reopen, hide, isOpen: () => !node.hidden };
+  return { open, showOverview, refreshOverview, reopen, start, reply: (text, isError) => { say(text, isError ? 'error' : 'ai'); }, hide, isOpen: () => !node.hidden };
 }
