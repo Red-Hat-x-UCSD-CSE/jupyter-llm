@@ -1,3 +1,5 @@
+import json
+import types
 import unittest
 
 from jupyter_ai_first.execution import ExecutionResult, KernelContext
@@ -328,6 +330,54 @@ class BranchNotebookModelTests(unittest.TestCase):
         self.assertIsInstance(revision, CellRevision)
         self.assertEqual(revision.code, "result = 2")
         self.assertIn("control provider", revision.summary)
+
+
+class ConverseAskBackTests(unittest.TestCase):
+    def provider(self, reply):
+        sent = []
+        provider = OpenAICompatibleProvider.__new__(OpenAICompatibleProvider)
+        provider.name, provider.model = "fake", "fake"
+        def fake(*, messages, structured=False):
+            sent.append(messages)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=json.dumps(reply)))])
+        provider._chat_completion = fake
+        return provider, sent
+
+    def test_history_and_context_reach_the_model_in_order(self):
+        provider, sent = self.provider({"kind": "plan", "message": "ok", "requires_confirmation": True})
+        provider.converse("survived", history=[{"role": "user", "content": "Predict who survives"},
+                                               {"role": "assistant", "content": "Which column is the outcome?"}], context=["df: DataFrame"])
+        self.assertEqual([m["role"] for m in sent[0]], ["system", "user", "assistant", "user"])
+        self.assertIn("df: DataFrame", sent[0][0]["content"])
+
+    def test_ask_rule_states_default_and_limit(self):
+        provider, sent = self.provider({"kind": "clarification", "message": "m", "question": "q"})
+        provider.converse("Predict who survives")
+        self.assertIn("default", sent[0][0]["content"])
+        self.assertIn("one question", sent[0][0]["content"])
+
+    def test_may_not_ask_turns_a_question_into_a_plan(self):
+        provider, sent = self.provider({"kind": "clarification", "message": "m", "question": "q"})
+        turn = provider.converse("Predict who survives", may_ask=False)
+        self.assertIn("Do not ask", sent[0][0]["content"])
+        self.assertEqual(turn.kind, "plan")
+        self.assertTrue(turn.requires_confirmation)
+
+    def test_scripted_converse_accepts_history(self):
+        self.assertEqual(DeterministicProvider().converse("Hello", history=[{"role": "user", "content": "x"}]).kind, "conversation")
+
+
+class ScriptedVariantCodeTests(unittest.TestCase):
+    def cell(self, cell_id, purpose):
+        return GeneratedCell(id=cell_id, title="t", purpose=purpose, code="")
+
+    def test_stratified_variant_gets_its_own_code(self):
+        cell = DeterministicProvider().generate_cell(request="r", cell=self.cell("split-data", "Split. Approach: Stratified split: Keeps balance."), prior_cell_ids=[])
+        self.assertIn("stratify=y", cell.code)
+
+    def test_empty_scripted_step_gets_default_code(self):
+        cell = DeterministicProvider().generate_cell(request="r", cell=self.cell("inspect-data", "Inspect."), prior_cell_ids=[])
+        self.assertIn("data", cell.code)
 
 
 if __name__ == "__main__":

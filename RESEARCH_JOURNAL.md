@@ -1145,3 +1145,364 @@ measured rate.
 - Should options be required to name a concrete method, and should
   validation check for undefined names in revised code?
 - Should the Q&A be kept with the cell, alongside future version history?
+
+## 2026-11-23 — Branching centralized in the high-level planner
+
+### Decision
+Review feedback found cell-level branching too complex for this stage. The
+cell agent no longer creates branches. It generates a candidate revision; if
+that candidate can change what later cells compute, the planner presents
+"keep current" and "apply revision" as branches and finalizes the user's
+choice back to the cell (candidate generation → planner review).
+
+### Implementation notes
+- Impact detection is static and conservative. Unparseable cells count as
+  affected, and in-place edits such as `inplace=True` count as writes.
+- Side-by-side runs use isolated kernels seeded with copies of notebook values.
+  An output is labeled "same" only when value digests match.
+- A revision is dropped if its cell changed during review.
+- This builds on merged `main` and does not depend on the unmerged option
+  preview branch.
+
+### Verification
+- Browser test with a local fake model covered apply, keep, and a cell edited
+  during review.
+- Browser test with `qwen2.5-coder:7b` via local Ollama: a revision changing
+  `df` opened planner review, the comparison showed `df`, `score`, and `final`
+  as different with notebook variables unchanged, and applying it updated the
+  cell. A comment-only revision skipped the planner.
+- Those Ollama runs used controlled downstream cells. With the unmodified
+  planner cells, comparison reported `ModuleNotFoundError: pandas` because
+  pandas is not a project dependency. A revision reached through a clarifying
+  question, and hosted models, have not been tested.
+
+### Limitations and open questions
+- Static analysis can miss side effects hidden inside helpers or libraries.
+- The planner compares the current cell with one candidate; it does not yet
+  ask the model for additional alternatives.
+- Functions and classes defined in the notebook cannot be copied to a branch
+  kernel, so comparisons that need them report an error.
+- How should this merge with the option preview work, which also runs
+  candidates in isolated kernels?
+
+## 2026-11-23 — Live plan review before cell creation
+
+### Decision
+The original question now produces a reviewable plan before any notebook cell
+exists, following the planner mockup: supervisor chat, dependency graph,
+editable step inspector, and a Next step / Full plan mode. The planner writes
+step contracts only; each cell agent writes code after approval. A failed live
+plan is reported and is never replaced with a scripted plan. Planner comparison
+now docks at the right because content above Jupyter's windowed cell scroller
+could not scroll.
+
+### Verification
+- With `qwen2.5-coder:7b` via Ollama, an 8-step plan took about 82 s, a chat
+  revision about 50 s, and approval created the first cell in about 5 s.
+- A local fake model verified Full plan cell creation and docked panel scrolling.
+
+### Limitations observed
+- The model can make unrequested edits during chat revision. In testing it
+  reverted a user-edited title and replaced a step to stay within the 8-step
+  limit. Both appeared in the preview before APPLY.
+- Plans cannot yet be revised after their cells have been created.
+- Starting a new plan still removes earlier generated cells (existing behavior).
+  The version tree below now keeps a recoverable copy.
+
+## 2026-11-23 — Version tree for plans and generated cells
+
+### Decision
+The planner owns a branching history stored in notebook metadata. Plan changes,
+created cells, cell revisions, and edits detected at run or switch time become
+versions. A planner review keeps the unchosen outcome as a branch. Editing from
+an older version starts a new branch, and restoring adds a new version rather
+than rewriting history.
+
+### Scope
+Versions store the plan, generated cell code, short output summaries, and saved
+comparison results. They do not store kernel variables, so cells must be rerun
+after switching. Hand-written cells without planner metadata are not versioned
+and are left in place by checkout.
+
+### Verification
+- Unit tests cover commits, branches, reviews, restore, checkout, and stored data.
+- A browser test with a local fake model covered review branching, switching,
+  automatic branch creation, comparison, restore, and reload.
+- A browser test with `qwen2.5-coder:7b` covered a live plan, first-cell version,
+  and reload.
+- Browser testing found that overlapping saves caused Jupyter's "File Changed"
+  dialog; version saves now wait and collapse into one write.
+
+### Limitations and open questions
+- History is limited to 200 versions and 4 MB per notebook.
+- Should hand-written cells join the tree once the team settles identity rules?
+- Should a saved history be stripped before notebooks are shared or committed?
+
+## 2026-11-23 — Downstream impact review in the planner
+
+### Decision
+A cell revision that can affect later cells now opens a planner page showing
+the changed variables and dependency path. The user can continue on the current
+branch, make a new branch with reviewed suggestions for later cells, or keep the
+current code and save the revision as an alternative. ASK AGENT never edits
+code; its answer can be turned into a revision that follows the same path.
+
+### Verification
+- Unit tests cover dependency paths, suggestion validation, and branch history.
+- A browser test with a local fake model covered back, keep, continue, new
+  branch, and the ASK AGENT path.
+- With `qwen2.5-coder:7b`, changing `df` from a list to a dict produced working
+  updates for two later cells, and the comparison ran on both branches.
+
+### Limitations observed
+- The model can make unrequested edits. In testing it changed a downstream
+  label from `count: {score}` to `count: {score + 1}`, so suggestions must be
+  reviewed and can be excluded individually.
+- Hand-written downstream cells are flagged but not rewritten.
+- Only cell revisions trigger this page. Direct typing in a cell does not.
+
+## 2026-11-23 — Shared planner navigation and step status
+
+### Decision
+An audit against the 14 planner user stories found that users could not return
+to a plan after approving it. A persistent Plan, Notebook, and Versions bar now
+connects those views and shows the current branch and version. An approved plan
+opens as a read-only overview with each step marked not created, needs run, or
+up to date. A single action runs the generated cells that need it.
+
+Suggested downstream updates and their checkbox choices now survive leaving the
+impact page, unless the code they were generated from changes. Placeholder UI
+was removed: the hardcoded notebook and kernel names, the view chip, and the
+inactive VIEW and FORK buttons.
+
+### Verification
+- `make test` passed with 98 tests and 19 subtests.
+- A browser test with a local fake model covered draft close and reopen, cell
+  creation from the overview, status changes, go to cell, kept suggestions,
+  continue on branch, running stale cells, versions, and kernel restart.
+
+### Limitations observed
+- Step status follows the plan's declared dependencies, so a wrong dependency
+  can produce a wrong status.
+- Run records are per page session. After a reload, cells show as needing a run.
+- The run action covers generated cells only, not hand-written cells.
+- Approved steps still cannot be revised from the plan page.
+
+## 2026-12-02 — Decision checkpoints, step alternatives, and a plan panel
+
+### Decision
+Feedback from the 2026-11-24 meeting: the version tree behaved like a stack,
+saving after every cell creation, run, and "save before" moment. A checkpoint
+is now saved only when something is decided: a plan approved or revised, a
+revision applied, a review outcome chosen, or a step alternative added or
+picked. Creating and running cells update the current checkpoint instead.
+Switching moves the "you are here" marker; unsaved hand edits become one
+"Edits before switching" checkpoint, and "restore as new" was removed.
+
+Each step now keeps up to 5 alternatives (A–E). The planner's first cell is
+A; the plan panel's **+** adds one from the cell agent ("Ask AI for another
+approach") or a copy to edit ("Write my own"); a review that keeps both
+outcomes adds one. A hand edit changes the alternative in use rather than
+creating one. A step warns ("Built on ① A, now using ① B") when an upstream
+step's alternative differs from the one its code was written against; it is
+not rewritten.
+
+A docked plan panel beside the notebook lists the approved steps with status,
+alternatives, and GO TO CELL. Each generated cell has a header naming its
+step (`① Load Data · — → scores`); hovering a cell highlights its step and
+hovering a step highlights and scrolls to its cell.
+
+### Verification
+- `make test` passed with 129 tests and 19 subtests (15 new history tests).
+- Browser test with the scripted planner: approving a plan, creating 3 cells
+  one at a time, and running cells twice left 1 checkpoint (previously one per
+  cell plus one per run). Adding and choosing an alternative each added one.
+  A hand edit followed by a switch added one "Edits before switching"
+  checkpoint. History and alternatives survived a reload.
+- With `qwen2.5-coder:7b` via Ollama: a 3-step live plan; "Ask AI for another
+  approach" on Compute Average returned a different implementation (B), and
+  the downstream print step showed the warning. With Ollama stopped, the panel
+  reported the connection error and added no alternative or checkpoint.
+
+### Limitations and open questions
+- Histories saved in the previous format are cleared with a notice, not
+  converted.
+- At the 5-alternative limit, a review's revision updates the current
+  alternative instead of adding one. Alternatives cannot be deleted.
+- An alternative's code is not checked against its neighbors; qwen's B for
+  Compute Average used `np` without importing it.
+- Fiona's option cards and step alternatives are independent. Should her
+  unchosen options become alternatives?
+
+### Follow-up (same day): switching fixes from user testing
+- Switching to a version rebuilt its missing cells in reverse order (① ③ ②):
+  cells inserted in one notebook transaction were not yet visible when the
+  next position was computed. Positions are now counted once, and reordering
+  runs in a second transaction. Verified by repeating the user's steps.
+- A user left hand edits on a branch, switched away and back, and thought
+  the work was lost: it was in the "Edits before switching" child. Those
+  entries are now named "v15 + your edits", and switching to a version that
+  has one says where the edits are.
+- Toggling A ↔ B to compare made one version per click (seven in one test
+  session). A switch right after another switch, with nothing else changed,
+  now updates that version instead. Adding an alternative still always adds one.
+- Alternatives can be removed (× on hover). Removing changes only the list,
+  not the notebook or history; versions that used it keep their own code.
+  The one in use and the last one cannot be removed, and letters are not
+  reused (after removing B, the next is C).
+- The ⚠ warning was information with no next step. It now offers RERUN FROM
+  HERE (run the changed step and everything after it) and CHECK DOWNSTREAM
+  (the existing downstream impact review, with the code the step was written
+  for as "before" and the code in use as "after").
+- A Save checkpoint button saves current edits as a version ("Saved by you")
+  when something changed.
+- The global prompt could not be typed into once cells existed: the
+  notebook's keydown handler moved focus to the active cell on every key.
+  Present on main as well; the prompt now keeps its key and mouse events.
+- qwen 7B's "another approach" for Compute Average used `np.mean` with no
+  import, so alternative B failed with NameError. The refine instructions now
+  ask for imports, and as a safety net the kernel adds imports for a short list
+  of conventional aliases (np, pd, plt, sns, math, statistics, random) when the
+  code uses one that neither the cell nor the notebook defines. The summary
+  says what was added. Applies to REFINE CELL as well (same function).
+- Wording pass for new users. Two words instead of five: "version" (a saved
+  point; Save checkpoint is now Save version) and "approach" (A/B/C for one
+  step). The full-page plan is the "High-level planner"; the side panel is the
+  "Sequence". Opening the planner page or Versions hides the Sequence panel,
+  which comes back on return, so the steps are never shown twice.
+  Chips say where an approach came from; the warning says cause and next step
+  (RERUN TO CHECK / ASK AI TO ADAPT IT); cell headers read "uses … · makes …";
+  status chips explain why a run is needed; a one-time hint explains the panel;
+  "Global supervisor:" prefixes are gone from status messages (the agent is
+  called the High-level planner in handoff messages). Caps buttons unchanged:
+  that is app-wide style, to raise with the team.
+
+## 2026-12-03/04 — Stories and variants replace the version tree
+
+### Decision
+Prof. Coblenz saw the 12/3 demo: versioning and branching ("Branch 3 · v6")
+were too confusing. He drew the model as a DAG: steps, each with variants, and
+a run is one path through them (V1 = A, B, D; V2 = A, C, E). He also asked for
+a clear notional machine, for variants to come from the AI inside a cell
+(Fiona's option cards), for variants with different code never to share a
+letter, and for the planner to offer several workflows up front.
+
+The new model, worked out with a clickable mockup
+(https://claude.ai/artifact/LTfbeU9DpH4Afu5mBqhziY):
+- **Steps** are the plan. **Variants** are named ways to do one step ("Drop
+  missing rows"), and their code never changes once written: any change makes
+  a new variant, so different code never shares a name. A **story** picks one
+  variant per step and has only its own steps.
+- The story you are on changes when you change it (adding step 4 while on V1
+  edits V1; no V3 appears). "Save as new story" is the only way to branch.
+- No history beyond Undo (20 steps). Trade-off accepted: going back to "V1 as
+  it was yesterday" needs a saved copy.
+- Notebooks with the old version tree are converted: the current version
+  becomes V1, letters become named variants, branch history is dropped.
+
+This entry covers piece 1 of 4 (stories store + Sequence panel). Still to do:
+planner + Sequence on one page without tabs, 2–3 workflows up front, variants
+from the cell AI. Spec: docs/superpowers/specs/2026-12-03-stories-and-variants-design.md.
+
+### Verification
+- `make test`: 165 passed (61 new stories tests; 46 version-tree tests removed
+  with version_tree.py).
+- Browser, scripted planner, scratch copy (checklist:
+  ~/Downloads/ersp/test-script-stories.md): approve plan → "V1 · Scripted plan";
+  edit + run twice → one "Inspect the current data (edited)"; pick original →
+  code restored; Save as new story → V2, pick edit in V2, switch to V1 →
+  original; Undo; reload keeps story and picks; the demo notebook (old tree,
+  "Branch 5 · v11") opened as "V1 · Student Scores Workflow" with its old
+  "My copy" approaches as variants and a conversion notice.
+
+### Limitations and open questions
+- Undo is global, not per story: after switching to V1, Undo reverts V2's last
+  change and switches back to V2. Should switching be undoable, or Undo be per
+  story?
+- Long variant names: only the picked chip fits; other variants scroll out of
+  view to the right.
+- A planner review's "new branch" now saves variants in the current story; to
+  keep the old setup the user must Save as new story first.
+- Final review (fresh reviewer) found two ways to lose work, now fixed: Undo
+  after switching stories reverted the other story's change (switching is now
+  its own Undo step), and typing a new prompt replaced all stories before the
+  plan was approved (now only on approval; cancelling keeps everything). Also
+  fixed: Undo keeps an unsaved edit first, re-picked edits no longer change in
+  place, plan revisions keep copied cells, and review buttons say "story"
+  instead of "branch" ("Try in a new story" now really saves a copy first).
+  172 tests pass.
+
+## 2026-12-04 — Workflows, a permanent Steps panel, variant list
+
+- Renamed "story" to **workflow** (W1, W2…) in everything the user sees: it is
+  Coblenz's word ("2–3 complete workflows") and "version" implied the old
+  time-travel model. Internal names (aif_stories, stories.py) are unchanged.
+- The Sequence panel is now **Steps**, always beside the notebook (no Hide, no
+  Sequence tab), matching the planner's word for its parts.
+- Variants: the sideways-scrolling chip line hid alternatives. Now the variant
+  in use shows with its description; "▾ N other ways" lists every alternative
+  one per line with a code preview, "Use this", "Remove", and which other
+  workflows use it ("also in W1"). Long names wrap.
+- Later (Coblenz): per-variant edit history so edits between "(edited)"
+  variants aren't lost. Noted in the spec; not started.
+- 174 tests pass; checked in the browser on a scratch copy.
+- Later 12/4: the prompt box above the notebook is gone. Questions are asked
+  in the High-level planner tab's chat: a notebook with no plan opens there,
+  and NEW PLAN starts over. The two tabs (High-level planner, Notebook) now
+  look like the Undo/Save buttons; the Notebook tab shows the cells with the
+  Steps panel beside them. Old notebooks with V1/V2 open as W1/W2.
+
+## 2026-12-04 — Workflows up front (piece 3)
+
+- The planner now offers 1–2 whole **workflows** (a third only if it can say
+  why) instead of asking decision questions. Each step lists its variants
+  ("Random 80/20 split" / "Stratified split"); each workflow picks one per step
+  and has a pitch that states the trade-off. Decision questions are gone: the
+  question a step's variants answer is shown as a "Choice:" line on the card.
+- Planner page: one card per workflow (first is "✓ recommended"); the graph
+  lists each step's variants with the selected workflow's in bold, and dims
+  steps that workflow skips. Approve reads "BUILD W1 · CREATE 4 CELLS".
+- Approving builds only the chosen workflow. The others appear in the Steps
+  panel picker as "(not built)" with a BUILD button that writes only the
+  missing cells; steps shared with a built workflow are reused, not rewritten.
+  The picker shows each workflow's last result.
+- Ask-back for beginners: when the goal or data is unclear the planner asks
+  one question that states a default, at most twice, then plans with the
+  defaults. Answers are folded into the request the planner drafts from.
+  Not checked in the browser (needs a live model); covered by unit tests.
+- Bug found in the browser: inserting a new cell at the end and moving it into
+  place blanked or duplicated cells in JupyterLab's shared model. New cells are
+  now inserted directly at their final position.
+- 199 tests pass; checked in the browser on a scratch copy (scripted model).
+- Later 12/4: a fresh notebook opens on the original global prompt box again;
+  once the first plan arrives the planner page takes over and the box is gone
+  for good. Clicking a step in the Steps panel shows one line (first sentence,
+  ≤120 chars) of what it does; hover for the full purpose.
+- Later 12/4 (demo prep, live qwen2.5-coder:7b): the old demo request listed fixed steps, so
+  the planner had no choice to offer (one workflow, by design). A request with a real method
+  question ("mean or median, since Eli's 20 is an outlier") gives two workflows every time.
+  Three fixes from live runs: (1) a request that already describes the workflow is planned,
+  not questioned — the 7B model asked "mean or median?" instead of offering both; ask-back
+  stays for vague requests. (2) The 7B model attached the wrong name/pitch to workflows
+  ("Drop outliers" on the mean workflow), so card names and pitches are now built from the
+  variants each workflow picks. (3) The ask-back prompt makes questions start with the
+  default ("I'll…"). Demo script: ~/Downloads/ersp/demo-script.md (top section).
+- Later 12/4: "Save as new workflow" no longer piles up identical copies. The first copy is
+  allowed (that is how an experiment starts), but saving again from a workflow that matches
+  another one exactly is refused: "W3 is the same as W1. Change a step first, or switch to
+  W1." Redo was considered and held off (Undo only, per spec).
+- Later 12/4: "+ Try another way" in the Steps panel now opens that step's cell AI ("Ask LLM
+  about cell", Fiona's flow) with a hint to describe the other way; an applied revision is
+  saved as a new way of the step. The panel's own add form (Ask AI to write it / Start from
+  the current code) is gone: it duplicated the cell AI and hid behind two clicks.
+  Coordination with Fiona on the cell AI's option cards is next.
+- Later 12/4: edits fork only when needed. Editing your own "(edited)" variant changes it in
+  place, even after moving on, as long as no other workflow uses it. Editing planner/AI code,
+  or a variant another workflow uses, still makes a new variant. This stops "(edited) 2, 3, …"
+  piling up; the cost is that earlier states of your own edit are kept only through Undo
+  (Coblenz's per-variant history would cover that later).
+- Cell AI revisions are always saved as a new variant, named after the request ("Use the
+  median"), whether applied directly or from the planner review. Checked live with
+  qwen2.5-coder:7b: both paths add a variant and keep the planner's variants. The review's
+  RUN SIDE BY SIDE still compares downstream results in temporary kernels (73.0 vs 70.0).
+  UI says "variant" instead of "way" ("+ New variant", "▾ 2 other variants").

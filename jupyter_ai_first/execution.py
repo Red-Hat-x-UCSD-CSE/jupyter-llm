@@ -188,7 +188,8 @@ class JupyterBranchExecutor:
         summary = "Kernel execution completed."
         if output:
             summary = f"Kernel output: {_summarize(' '.join(output))}"
-        return ExecutionResult(executed=True, summary=summary)
+        # ``summary`` is clipped for display; ``value`` keeps the full text.
+        return ExecutionResult(executed=True, summary=summary, value=" ".join(output) or None)
 
 
 def _summarize(value: Any, limit: int = 240) -> str:
