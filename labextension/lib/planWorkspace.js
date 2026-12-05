@@ -1,9 +1,10 @@
 // High-level plan review: chat, dependency graph, and step inspector. It edits
 // only an in-memory draft. No notebook cell exists until the user approves.
 // After approval the same page is a read-only overview with each step's status.
+import { CHANGE_LABELS, effectLines } from './changeWords';
 export const STATUS_LABELS = {
     missing: 'NOT CREATED',
-    stale: 'NEEDS RUN',
+    stale: CHANGE_LABELS.needsRun,
     current: 'UP TO DATE'
 };
 const HISTORY_SENT = 6;
@@ -495,15 +496,16 @@ export function createPlanWorkspace(host, call, callbacks) {
             warn.append(keep);
             card.append(warn);
         });
-        const stepTitle = (id) => { var _a; return ((_a = [...revision.steps, ...steps].find(step => step.id === id)) === null || _a === void 0 ? void 0 : _a.title) || id; };
+        // "③ Group by species": numbered as in the revised plan; a removed step keeps its old number.
+        const stepName = (id) => {
+            const list = revision.steps.some(step => step.id === id) ? revision.steps : steps;
+            const index = list.findIndex(step => step.id === id);
+            return index < 0 ? id : `${'①②③④⑤⑥⑦⑧⑨⑩'[index] || `(${index + 1})`} ${list[index].title}`;
+        };
         if (revision.effects) {
             const effects = el('ul', 'aif-plan-diff');
-            const { generate, remove, keep } = revision.effects;
-            if (generate.length)
-                effects.append(el('li', 'aif-plan-diff-changed', `Writes new code: ${generate.map(stepTitle).join(', ')}`));
-            if (remove.length)
-                effects.append(el('li', 'aif-plan-diff-removed', `Removes cell: ${remove.map(stepTitle).join(', ')}`));
-            effects.append(el('li', '', `Keeps ${keep.length} cell${keep.length === 1 ? '' : 's'} as written`));
+            const style = { changed: 'aif-plan-diff-changed', stale: 'aif-plan-diff-stale', removed: 'aif-plan-diff-removed', same: '' };
+            effectLines(revision.effects, stepName).forEach(line => effects.append(el('li', style[line.kind], line.text)));
             card.append(el('span', 'aif-plan-kicker', 'NOTEBOOK CELLS'), effects);
         }
         const actions = el('div', 'aif-plan-actions');

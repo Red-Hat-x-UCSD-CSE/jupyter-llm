@@ -249,7 +249,7 @@ def assess_downstream_impact(
     if not (before.analyzable and after.analyzable):
         return DownstreamImpact(
             True,
-            "This cell could not be analyzed, so later cells are treated as affected.",
+            "This cell could not be analyzed, so every later cell is marked NEEDS RUN to be safe.",
             affected_cell_ids=tuple(cell.id for cell in cells),
         )
 
@@ -274,7 +274,7 @@ def assess_downstream_impact(
     count = f"{len(affected)} later {'cell' if len(affected) == 1 else 'cells'}"
     reason = f"This revision can change {', '.join(names) or 'cell state'}, used by {count}."
     if unanalyzable:
-        reason += " At least one later cell could not be analyzed and is treated as affected."
+        reason += " At least one later cell could not be analyzed, so it is marked NEEDS RUN to be safe."
     return DownstreamImpact(True, reason, names, tuple(affected))
 
 

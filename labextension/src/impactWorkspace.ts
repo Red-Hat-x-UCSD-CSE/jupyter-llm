@@ -1,3 +1,4 @@
+import { IMPACT_HELP, impactBadge, impactReason } from './changeWords';
 // Planner page for a cell change that affects later cells. It shows the changed
 // dependencies and lets the user continue or branch. Nothing is written to the
 // notebook until one of the decision buttons is used.
@@ -148,11 +149,11 @@ export function createImpactWorkspace(
         const incoming = review.graph.edges.filter(edge => edge.to === item.id);
         const names = Array.from(new Set(incoming.flatMap(edge => edge.names)));
         graph.append(el('div', `aif-impact-link${incoming.length ? ' aif-impact-link-active' : ''}`,
-          incoming.length ? (names.length ? `uses changed ${names.join(', ')}` : 'may be affected') : 'not affected'));
+          impactReason(names, incoming.length > 0)));
       }
       const card = el('article', `aif-impact-node aif-impact-node-${item.state}`);
       const top = el('div', 'aif-impact-node-top');
-      const badge = item.state === 'changed' ? 'REVISED' : item.state === 'affected' ? 'AFFECTED' : 'UNCHANGED';
+      const badge = impactBadge(item.state);
       top.append(el('strong', '', item.title), el('span', 'aif-impact-badge', item.managed ? badge : `${badge} · HAND-WRITTEN`));
       card.append(top, el('pre', 'aif-impact-code', item.code));
       graph.append(card);
@@ -160,6 +161,7 @@ export function createImpactWorkspace(
     const suggestionList = el('div', 'aif-impact-suggestions');
     const center = el('div', 'aif-impact-scroll');
     // Results are compared on the Compare workflows page (after TRY IN A NEW WORKFLOW).
+    if (affected.length) center.append(el('p', 'aif-plan-note', IMPACT_HELP));
     center.append(graph, suggestionList);
     const graphPane = el('section', 'aif-plan-pane aif-plan-graph-pane');
     graphPane.append(el('div', 'aif-plan-pane-head', 'DEPENDENCIES'), center);
@@ -286,7 +288,7 @@ export function createImpactWorkspace(
     if (!review.cell_managed) {
       branchOption.append(el('p', 'aif-version-action-note', 'This cell is hand-written, so it is not part of any workflow and cannot start a new one.'));
     } else if (!updatable.length) {
-      branchOption.append(el('p', 'aif-version-action-note', 'The affected cells are hand-written, so no updates can be suggested. You can still try this revision in a new workflow.'));
+      branchOption.append(el('p', 'aif-version-action-note', 'The cells marked NEEDS RUN are hand-written, so no code updates can be suggested. You can still try this revision in a new workflow.'));
     }
     if (handWritten.length) {
       branchOption.append(el('p', 'aif-version-action-note', `Hand-written cells stay as they are: ${handWritten.map(item => item.title).join(', ')}.`));

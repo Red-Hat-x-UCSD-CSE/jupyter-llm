@@ -8,6 +8,7 @@ import { ApprovedRevision, createPlanWorkspace, DecisionPoint, PlanDraft, PlanEf
 import { createStoryManager, SavedVersion, StoryInfo, VersionCell, VersionPlan, WarningSource } from './stories';
 import { createPlanPanel, stepNumber } from './planPanel';
 import { namesMade, staleReadWarning } from './staleReads';
+import { adaptHint } from './changeWords';
 import { differingLines } from './compareDiff';
 import { scopedKernelCode } from './kernelCode';
 import { createComparePage } from './compareWorkspace';
@@ -1407,7 +1408,7 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
         const base = versions.snapshot();
         const applied = handoff.finalize('revision');
         close();
-        setActivity(applied ? `Revision applied as a new variant of ${handoff.title}. Use the Run button in the navigation bar to update affected cells.` : `${changedDuringReview}`);
+        setActivity(applied ? `Revision applied as a new variant of ${handoff.title}. Use the Run button in the navigation bar to run the cells marked NEEDS RUN.` : `${changedDuringReview}`);
         if (applied) void versions.applyCells(base, versions.snapshot(), label, 'review', true);
       },
       onBranch: async updates => {
@@ -1851,7 +1852,16 @@ function createPrompt(panel: NotebookPanel | null, hostNode?: HTMLElement): HTML
       if (newBranch && await versions.saveAsNew()) return 'A new workflow could not be saved, so the plan was not changed.';
       const applied = await versions.applyCells(base, candidate, label, 'review', true);
       if (!applied) return 'The plan change could not be saved.';
-      const note = `Plan updated${newBranch ? ` in a new workflow (${versions.location()})` : ''}. ${written.size ? 'Use the Run button above to rebuild the results.' : 'No cell code changed.'}`;
+      // Later steps written for code this change replaced now show ⚠ in the Steps panel;
+      // say so here, since the planner page does not show that panel.
+      const number = (id: string): string => {
+        const index = steps.findIndex(step => step.id === id);
+        return index < 0 ? id : `${'①②③④⑤⑥⑦⑧⑨⑩'[index] || `(${index + 1})`} ${steps[index].title}`;
+      };
+      const warned = Object.entries(versions.stepState().warningSources).flatMap(([stepId, sources]) =>
+        sources.filter(source => written.has(source.upstream)).map(source => ({ step: number(stepId), upstream: number(source.upstream) })));
+      const hint = adaptHint(warned);
+      const note = `Plan updated${newBranch ? ` in a new workflow (${versions.location()})` : ''}. ${written.size ? 'Use the Run button above to rebuild the results.' : 'No cell code changed.'}${hint ? ` ${hint}` : ''}`;
       setActivity(`${note}`);
       if (activeCellIndex > 0) planWorkspace.showOverview(activePlan.request, activePlan.title, activePlan.steps, overviewView(), toolbarHeight(), note);
       syncNav();

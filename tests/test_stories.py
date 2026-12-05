@@ -431,6 +431,24 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertEqual(result["checkout"]["delete"], ["score"])
         self.assertEqual([c["key"] for c in result["checkout"]["insert"]], ["report"])
 
+    def test_planner_rewrite_warns_the_steps_that_read_it(self):
+        # The planner path's "check their code" already exists: new code for a step is a
+        # new variant, so a later step built on the old one gets the ⚠ warning with
+        # ASK AI TO ADAPT IT (the same downstream review the cell AI uses).
+        store = started({"prepare": "df = data", "score": "s = df.mean()"})
+        base = story_snapshot(store, "W1")
+        result = apply_operation({"operation": "apply_cells", "store": store, "snapshot": base, "current_cells": base["cells"],
+                                  "cells": {"prepare": "df = data.fillna(0)"}, "name": "Plan revision", "source": "review", "select": True})
+        rows = result["warning_sources"]
+        self.assertEqual([(row["upstream"], row["now"]) for row in rows["score"]], [("prepare", "Plan revision")])
+
+    def test_planner_rewrite_does_not_warn_a_step_that_ignores_it(self):
+        store = started({"prepare": "df = data", "score": "s = 1"})
+        base = story_snapshot(store, "W1")
+        result = apply_operation({"operation": "apply_cells", "store": store, "snapshot": base, "current_cells": base["cells"],
+                                  "cells": {"prepare": "df = data.fillna(0)"}, "name": "Plan revision", "source": "review", "select": True})
+        self.assertNotIn("score", result["warning_sources"])
+
     def test_undo_returns_checkout(self):
         store, _ = add_variant(two_stories(), "prepare", "Drop nulls", "", "x", "refine")
         result = apply_operation({"operation": "undo", "store": store, "current_cells": story_snapshot(store, "W2")["cells"]})

@@ -340,11 +340,33 @@ def plan_revision_effects(
     order = [step["id"] for step in after]
     last = max((index for index, step_id in enumerate(order) if step_id in existing), default=-1)
     generate = [step_id for step_id in order[: last + 1] if step_id not in existing or step_id in rewrite]
+    keep = [step_id for step_id in order if step_id in existing and step_id not in generate]
+    # One plain reason per cell that needs attention, in the words the cards show.
+    name = {step["id"]: f"{_number(index)} {step['title']}" for index, step in enumerate(after)}
+    by_id = {step["id"]: step for step in after}
+    reasons: dict[str, str] = {}
+    for step_id in generate:
+        changed_inputs = [dep for dep in by_id[step_id].get("depends_on") or [] if dep in new_outputs]
+        if step_id not in existing:
+            reasons[step_id] = "new step"
+        elif set(diff["changed"].get(step_id, [])) - {"title", "agent_role"}:
+            reasons[step_id] = "its job changed"
+        elif changed_inputs:
+            reasons[step_id] = f"{name[changed_inputs[0]]} now makes different results"
+    # Kept code still reads results that are about to change: same code, old results.
+    rerun: list[str] = []
+    for step_id in keep:
+        source = next((dep for dep in by_id[step_id].get("depends_on") or [] if dep in generate or dep in rerun), None)
+        if source:
+            rerun.append(step_id)
+            reasons[step_id] = f"uses the result of {name[source]}, which {'gets new code' if source in generate else 'needs a run'}"
     return {
         "generate": generate,
         "relabel": [step_id for step_id in diff["changed"] if step_id in existing and step_id not in rewrite],
         "remove": [step_id for step_id in diff["removed"] if step_id in existing],
-        "keep": [step_id for step_id in order if step_id in existing and step_id not in generate],
+        "keep": keep,
+        "rerun": rerun,
+        "reasons": reasons,
     }
 
 

@@ -207,6 +207,26 @@ class ApprovedPlanEffectsTests(unittest.TestCase):
         result = self.effects([step("a"), step("b")], [step("a")], ["a", "b"])
         self.assertEqual((result["remove"], result["keep"]), (["b"], ["a"]))
 
+    def test_cells_after_new_code_need_a_run_with_a_reason(self):
+        # ③ gets new code but keeps its outputs: ④ and ⑤ keep their code, yet their results are old.
+        before = [step("a"), step("b", ["a"], title="Clean"), step("c", ["b"], title="Group"), step("d", ["c"], title="Plot"), step("e", ["a"])]
+        after = [before[0], {**before[1], "purpose": "Fill with the median."}, *before[2:]]
+        result = self.effects(before, after, ["a", "b", "c", "d", "e"])
+        self.assertEqual(result["generate"], ["b"])
+        self.assertEqual(result["rerun"], ["c", "d"])
+        self.assertEqual(result["keep"], ["a", "c", "d", "e"])
+        self.assertEqual(result["reasons"]["b"], "its job changed")
+        self.assertEqual(result["reasons"]["c"], "uses the result of ② Clean, which gets new code")
+        self.assertEqual(result["reasons"]["d"], "uses the result of ③ Group, which needs a run")
+        self.assertNotIn("e", result["reasons"])
+
+    def test_reasons_for_new_steps_and_changed_inputs(self):
+        before = [step("a"), step("c", ["a"])]
+        after = [step("a", outputs=["renamed"]), step("b", ["a"]), step("c", ["a"])]
+        reasons = self.effects(before, after, ["a", "c"])["reasons"]
+        self.assertEqual(reasons["b"], "new step")
+        self.assertEqual(reasons["c"], "① A now makes different results")
+
     def test_revision_reports_effects_when_cells_exist(self):
         current = [step("a", code="a = 1")]
         reply = {"steps": [step("a", purpose="New.")]}

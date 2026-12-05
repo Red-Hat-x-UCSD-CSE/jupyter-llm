@@ -261,6 +261,7 @@
 .aif-plan-diff-added { color: #338f66; }
 .aif-plan-diff-changed { color: #8a5c12; }
 .aif-plan-diff-removed { color: #b4474c; }
+.aif-plan-diff-stale { color: #8f5f12; font-style: italic; }
 .aif-plan-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .aif-plan-resolved { color: #667080; font-size: 9px; font-weight: 700; }
 .aif-plan-composer { display: flex; flex: 0 0 auto; gap: 6px; padding: 9px; border-top: 1px solid #d1dbe8; }

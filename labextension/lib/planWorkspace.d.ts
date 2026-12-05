@@ -47,6 +47,8 @@ export type PlanEffects = {
     relabel: string[];
     remove: string[];
     keep: string[];
+    rerun?: string[];
+    reasons?: Record<string, string>;
 };
 export type ApprovedRevision = {
     steps: PlanStep[];
