@@ -120,7 +120,7 @@ class StartAndViewTests(unittest.TestCase):
             validate_store({"schema": 2, "versions": {}, "active_id": None})
 
     def test_warning_when_upstream_pick_differs_from_built_on(self):
-        store = started({"prepare": "df = data", "score": "s = 1"})
+        store = started({"prepare": "df = data", "score": "s = len(df)"})
         store["steps"]["prepare"]["variants"]["v2"] = {
             "name": "Other", "description": "", "code": "df = other", "source": "edit", "built_on": {}, "created_at": "",
         }
@@ -549,6 +549,46 @@ class SmallFixTests(unittest.TestCase):
         self.assertEqual(undo(result["store"])["active"], "W1")
 
 
+class QaFixTests(unittest.TestCase):
+    def with_variant(self, prepare_new, score="s = len(df)"):
+        store = started({"prepare": "df = data  # load", "score": score})
+        store["steps"]["prepare"]["variants"]["v2"] = {
+            "name": "Prepare (edited)", "description": "", "code": prepare_new, "source": "edit", "built_on": {}, "created_at": "",
+        }
+        store["steps"]["prepare"]["order"].append("v2")
+        store["steps"]["prepare"]["next_id"] = 3
+        store["stories"]["W1"]["picks"]["prepare"] = "v2"
+        return view(store)["warnings"]
+
+    def test_comment_only_edit_upstream_gives_no_warning(self):
+        self.assertEqual(self.with_variant("df = data  # loaded from disk"), {})
+
+    def test_edit_to_a_value_the_step_does_not_read_gives_no_warning(self):
+        self.assertEqual(self.with_variant("df = data\nnote = 'x'", score="s = 1"), {})
+
+    def test_edit_to_a_value_the_step_reads_still_warns(self):
+        self.assertIn("score", self.with_variant("df = data.dropna()"))
+
+    def test_rename_rejects_another_workflows_name(self):
+        store = two_stories()
+        with self.assertRaises(ValueError):
+            rename_story(store, "W2", store["stories"]["W1"]["name"])
+
+    def test_rename_caps_length_and_same_name_adds_no_undo(self):
+        store = two_stories()
+        renamed = rename_story(store, "W2", "x" * 500)
+        self.assertLessEqual(len(renamed["stories"]["W2"]["name"]), 60)
+        before = len(renamed["undo"])
+        self.assertEqual(len(rename_story(renamed, "W2", renamed["stories"]["W2"]["name"])["undo"]), before)
+
+    def test_pitch_is_dropped_once_the_workflow_changes(self):
+        store = started({"prepare": "df = data", "score": "s = 1"})
+        store["stories"]["W1"]["pitch"] = "Uses the arithmetic mean."
+        store, _ = add_variant(store, "prepare", "Other", "", "df = other", "review", select=False)
+        store = pick(store, "prepare", "v2")
+        self.assertEqual(store["stories"]["W1"]["pitch"], "")
+
+
 class WorkflowStartTests(unittest.TestCase):
     POOL = [{"id": "load", "title": "Load", "purpose": "p", "variants": [{"id": "main", "name": "Load", "description": ""}], "question": ""},
             {"id": "clean", "title": "Clean", "purpose": "p", "depends_on": ["load"], "question": "Drop or fill?",
@@ -616,10 +656,13 @@ class WorkflowStartTests(unittest.TestCase):
         self.assertEqual(result["active"], "W1")
         self.assertTrue(result["stories"][1]["built"])
 
-    def test_last_output_is_latest_step_with_output(self):
+    def test_last_output_is_only_the_final_steps_output(self):
         store = self.begin()
+        # A stray print in an earlier step is not the workflow's result.
         store["stories"]["W1"]["outputs"] = {"load": "5 rows", "clean": ""}
-        self.assertEqual(view(store)["stories"][0]["last_output"], "5 rows")
+        self.assertEqual(view(store)["stories"][0]["last_output"], "")
+        store["stories"]["W1"]["outputs"] = {"load": "5 rows", "clean": "Students above average: Ana, Ben"}
+        self.assertEqual(view(store)["stories"][0]["last_output"], "Students above average: Ana, Ben")
 
     def test_write_missing_operation_returns_checkout(self):
         snap = {"plan": {"request": "r", "title": "T", "steps": self.POOL}, "cells": []}
@@ -640,3 +683,72 @@ class WorkflowStartTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AutoNameTests(unittest.TestCase):
+    """An unrenamed copy is named after how it differs ("W1 + Drop nulls"); a name the user gives stays."""
+
+    def op(self, store, **request):
+        snap = story_snapshot(store, store["active"])
+        return apply_operation({"store": store, "snapshot": snap, "current_cells": snap["cells"], **request})
+
+    def copy_with_variant(self):
+        result = self.op(started({"prepare": "df = data", "score": "s = 1"}), operation="save_as_new")
+        store, variant = add_variant(result["store"], "prepare", "Drop nulls", "", "x", "refine")
+        return store, variant
+
+    def test_identical_copy_is_copy_of(self):
+        result = self.op(started(), operation="save_as_new")
+        self.assertEqual(result["stories"][1]["name"], "Copy of W1")
+
+    def test_copy_named_after_the_variant_it_picks(self):
+        store, _ = self.copy_with_variant()
+        result = self.op(store, operation="load")
+        self.assertEqual(result["stories"][1]["name"], "W1 + Drop nulls")
+
+    def test_going_back_to_the_same_picks_is_copy_of_again(self):
+        store, _ = self.copy_with_variant()
+        result = self.op(store, operation="pick", step_id="prepare", variant_id="v1")
+        self.assertEqual(result["stories"][1]["name"], "Copy of W1")
+
+    def test_added_and_removed_steps_are_named(self):
+        result = self.op(started({"prepare": "df = data", "score": "s = 1"}), operation="save_as_new")
+        store = sync(result["store"], {"plan": {"request": "predict churn", "title": "Churn plan", "steps": [
+            {"id": "prepare", "title": "Prepare", "purpose": "p"},
+            {"id": "plot", "title": "Plot scores", "purpose": "p", "depends_on": ["prepare"]},
+        ]}, "cells": [{"key": "prepare", "title": "Prepare", "code": "df = data"}]}, "Changed plan")
+        result = self.op(store, operation="load")
+        self.assertEqual(result["stories"][1]["name"], "W1 + Plot scores, no Score")
+
+    def test_renamed_copy_keeps_its_name(self):
+        store, _ = self.copy_with_variant()
+        renamed = self.op(store, operation="rename_story", story_id="W2", name="Careful")["store"]
+        result = self.op(renamed, operation="pick", step_id="prepare", variant_id="v1")
+        self.assertEqual(result["stories"][1]["name"], "Careful")
+        # Renaming it to a "W1 + …" name on purpose is kept as typed, too.
+        again = self.op(result["store"], operation="rename_story", story_id="W2", name="W1 + mine")
+        self.assertEqual(again["stories"][1]["name"], "W1 + mine")
+        self.assertEqual(self.op(again["store"], operation="load")["stories"][1]["name"], "W1 + mine")
+
+    def test_a_name_given_when_saving_is_kept(self):
+        store = save_as_new(started({"prepare": "df = data", "score": "s = 1"}), "Careful")
+        store, _ = add_variant(store, "prepare", "Drop nulls", "", "x", "refine")
+        self.assertEqual(self.op(store, operation="load")["stories"][1]["name"], "Careful")
+
+    def test_auto_names_stay_unique_and_short(self):
+        store, _ = self.copy_with_variant()
+        store = rename_story(store, "W1", "W1 + Drop nulls")
+        result = self.op(store, operation="load")
+        self.assertEqual(result["stories"][1]["name"], "W1 + Drop nulls (2)")
+        long_store, _ = add_variant(self.op(started({"prepare": "df = data", "score": "s = 1"}), operation="save_as_new")["store"],
+                                    "prepare", "x" * 80, "", "x", "refine")
+        self.assertLessEqual(len(self.op(long_store, operation="load")["stories"][1]["name"]), 60)
+
+    def test_planner_workflows_and_old_stores_are_not_renamed(self):
+        result = self.op(started(), operation="load")
+        self.assertEqual(result["stories"][0]["name"], "Churn plan")
+        old = save_as_new(started({"prepare": "df = data", "score": "s = 1"}))
+        for key in ("copy_of", "auto_name"):
+            old["stories"]["W2"].pop(key)
+        old, _ = add_variant(old, "prepare", "Drop nulls", "", "x", "refine")
+        self.assertEqual(self.op(old, operation="load")["stories"][1]["name"], "Copy of W1")

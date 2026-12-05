@@ -27,7 +27,8 @@ export function createComparePage(host, top) {
         back.addEventListener('click', onBack);
         header.append(heading, el('span', 'aif-plan-spacer'), back);
         const scroll = el('div', 'aif-impact-scroll');
-        request.notes.forEach(note => scroll.append(el('p', 'aif-plan-note', note)));
+        // Warnings use the same style as a branch that failed to run.
+        request.notes.forEach(note => scroll.append(el('p', note.startsWith('Warning:') ? 'aif-compare-error' : 'aif-plan-note', note)));
         if (request.body)
             scroll.append(request.body);
         node.replaceChildren(header, scroll);

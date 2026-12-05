@@ -29,22 +29,61 @@ export function sharedEndingCode(panel) {
         .map(widget => String(widget.model.sharedModel.getSource()))
         .filter(code => code.trim());
 }
+export function cellsBetweenSteps(panel) {
+    const widgets = panel.content.widgets;
+    const start = endingStart(widgets);
+    const found = [];
+    const above = [];
+    widgets.forEach((widget, index) => {
+        var _a, _b, _c;
+        const stepId = stepIdOf(widget);
+        if (stepId) {
+            above.unshift(stepId);
+            return;
+        }
+        if (!above.length || index >= start || ((_a = widget === null || widget === void 0 ? void 0 : widget.model) === null || _a === void 0 ? void 0 : _a.type) !== 'code' || ((_c = (_b = widget.model).getMetadata) === null || _c === void 0 ? void 0 : _c.call(_b, 'aif')))
+            return;
+        const code = String(widget.model.sharedModel.getSource());
+        if (code.trim())
+            found.push({ position: index + 1, code, stepsAbove: [...above] });
+    });
+    return found;
+}
+// The user's own code cells (not steps) at or after a notebook position.
+export function ownCellsFrom(panel, from) {
+    return panel.content.widgets.slice(from)
+        .filter(widget => {
+        var _a, _b, _c;
+        return ((_a = widget === null || widget === void 0 ? void 0 : widget.model) === null || _a === void 0 ? void 0 : _a.type) === 'code' && !stepIdOf(widget) && !((_c = (_b = widget.model).getMetadata) === null || _c === void 0 ? void 0 : _c.call(_b, 'aif'))
+            && String(widget.model.sharedModel.getSource()).trim();
+    });
+}
 const ENDING_NOTE = 'Your own cells: not part of any workflow. They stay here when you switch workflows, and Compare runs them after each workflow.';
 // Only the step's number and name: the Steps panel already says what it uses and makes.
 export function headerText(step, index) {
     return `${stepNumber(index)} ${step.title}`;
 }
-export function linkCellsToSteps(panel, steps, onHover) {
+export function linkCellsToSteps(panel, steps, onHover, 
+// A note for a cell whose output is left over from another workflow, or null.
+outputNote = () => null) {
     var _a;
     let highlighted = null;
     const refresh = () => {
         const plan = steps();
         const ending = endingStart(panel.content.widgets);
         panel.content.widgets.forEach((widget, position) => {
-            var _a, _b;
+            var _a, _b, _c;
             const node = widget.node;
             (_a = node.querySelector(':scope > .aif-step-header')) === null || _a === void 0 ? void 0 : _a.remove();
             (_b = node.querySelector(':scope > .aif-ending-divider')) === null || _b === void 0 ? void 0 : _b.remove();
+            (_c = node.querySelector(':scope > .aif-output-note')) === null || _c === void 0 ? void 0 : _c.remove();
+            const note = outputNote(widget);
+            if (note) {
+                const label = document.createElement('div');
+                label.className = 'aif-output-note';
+                label.textContent = note;
+                node.prepend(label);
+            }
             if (position === ending) {
                 const divider = document.createElement('div');
                 divider.className = 'aif-ending-divider';

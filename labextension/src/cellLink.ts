@@ -32,6 +32,36 @@ export function sharedEndingCode(panel: NotebookPanel): string[] {
     .filter(code => code.trim());
 }
 
+// The user's own non-empty code cells placed between workflow steps, with the
+// step ids above each one (nearest first): Compare runs a cell after the
+// nearest of those steps that the workflow has.
+export type BetweenCell = { position: number; code: string; stepsAbove: string[] };
+
+export function cellsBetweenSteps(panel: NotebookPanel): BetweenCell[] {
+  const widgets = panel.content.widgets as any[];
+  const start = endingStart(widgets);
+  const found: BetweenCell[] = [];
+  const above: string[] = [];
+  widgets.forEach((widget, index) => {
+    const stepId = stepIdOf(widget);
+    if (stepId) {
+      above.unshift(stepId);
+      return;
+    }
+    if (!above.length || index >= start || widget?.model?.type !== 'code' || widget.model.getMetadata?.('aif')) return;
+    const code = String(widget.model.sharedModel.getSource());
+    if (code.trim()) found.push({ position: index + 1, code, stepsAbove: [...above] });
+  });
+  return found;
+}
+
+// The user's own code cells (not steps) at or after a notebook position.
+export function ownCellsFrom(panel: NotebookPanel, from: number): any[] {
+  return (panel.content.widgets as any[]).slice(from)
+    .filter(widget => widget?.model?.type === 'code' && !stepIdOf(widget) && !widget.model.getMetadata?.('aif')
+      && String(widget.model.sharedModel.getSource()).trim());
+}
+
 const ENDING_NOTE = 'Your own cells: not part of any workflow. They stay here when you switch workflows, and Compare runs them after each workflow.';
 
 // Only the step's number and name: the Steps panel already says what it uses and makes.
@@ -42,7 +72,9 @@ export function headerText(step: PlanStep, index: number): string {
 export function linkCellsToSteps(
   panel: NotebookPanel,
   steps: () => PlanStep[],
-  onHover: (stepId: string | null) => void
+  onHover: (stepId: string | null) => void,
+  // A note for a cell whose output is left over from another workflow, or null.
+  outputNote: (widget: any) => string | null = () => null
 ): { highlightCell: (stepId: string | null) => void; refresh: () => void } {
   let highlighted: string | null = null;
 
@@ -53,6 +85,14 @@ export function linkCellsToSteps(
       const node: HTMLElement = widget.node;
       node.querySelector(':scope > .aif-step-header')?.remove();
       node.querySelector(':scope > .aif-ending-divider')?.remove();
+      node.querySelector(':scope > .aif-output-note')?.remove();
+      const note = outputNote(widget);
+      if (note) {
+        const label = document.createElement('div');
+        label.className = 'aif-output-note';
+        label.textContent = note;
+        node.prepend(label);
+      }
       if (position === ending) {
         const divider = document.createElement('div');
         divider.className = 'aif-ending-divider';

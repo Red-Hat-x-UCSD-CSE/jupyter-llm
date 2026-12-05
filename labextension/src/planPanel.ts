@@ -23,6 +23,10 @@ export type PlanPanelDeps = {
   };
   rerunFrom: (stepId: string) => Promise<void>;
   buildWorkflow: () => Promise<void>;
+  // False while the approved plan's cells are still being created.
+  canBuild: () => boolean;
+  // True while a cell runs: workflow actions wait for it to finish.
+  kernelBusy: () => boolean;
   compareWorkflows: () => void;
   checkDownstream: (stepId: string, source: WarningSource) => Promise<void>;
   goToCell: (stepId: string) => void;
@@ -46,7 +50,7 @@ const HINT_KEY = 'aif-steps-hint-dismissed';
 // Why a step needs a run, in words; the status itself does not say which.
 const STATUS_HINTS: Record<StepStatus, string> = {
   missing: 'This step has no cell yet. Create it from the high-level planner.',
-  stale: 'Run this cell: it has not run yet, its code changed, its last run failed, or a step it uses changed.',
+  stale: 'Run this cell: it has not run yet, its code changed, its last run failed, or a step it uses changed. If a step it uses has no cell yet, create that step first.',
   current: 'This cell ran with its current code and inputs.'
 };
 
@@ -121,6 +125,8 @@ export function createPlanPanel(deps: PlanPanelDeps): {
   deps.host.append(node);
 
   let busy: string | null = null;
+  // The workflow a switch is heading to, while it waits for the kernel.
+  let switchingTo: string | null = null;
   let highlighted: string | null = null;
   let renderPending = false;
 
@@ -132,10 +138,16 @@ export function createPlanPanel(deps: PlanPanelDeps): {
     if (!(event.target as HTMLElement).closest('details')) closeMenus();
   });
 
+  // A message belongs to the workflow it was said on; success notes also fade.
+  let saidOn: string | null = null;
+  let fadeTimer: number | undefined;
   const say = (message: string, isError = false): void => {
+    window.clearTimeout(fadeTimer);
     status.textContent = message;
     status.hidden = !message;
     status.classList.toggle('aif-version-status-error', isError);
+    saidOn = deps.stories.stepState().active;
+    if (message && !isError) fadeTimer = window.setTimeout(() => say(''), 8000);
     if (message) deps.onActivity(message);
   };
 
@@ -178,6 +190,8 @@ export function createPlanPanel(deps: PlanPanelDeps): {
       return;
     }
     renderPending = false;
+    // A message about another workflow no longer applies here.
+    if (!status.hidden && saidOn !== deps.stories.stepState().active && busy === null) say('');
     const steps = deps.steps();
     const statuses = deps.statuses();
     const state = deps.stories.stepState();
@@ -288,11 +302,14 @@ export function createPlanPanel(deps: PlanPanelDeps): {
           const use = button('aif-plan-secondary', 'USE THIS', () => void choose(step, variantId));
           use.disabled = busy !== null || !variant.has_code;
           use.title = variant.has_code ? `Use ${variant.name} for ${step.title} in ${state.active}` : `${variant.name} has no code yet`;
-          // One used by another workflow is refused with a reason when removed.
-          const drop = button('aif-variant-remove', 'Remove', () => void remove(step, variantId));
-          drop.disabled = busy !== null;
-          drop.title = `Remove ${variant.name} from ${step.title}`;
-          actions.append(use, drop);
+          actions.append(use);
+          // One another workflow uses cannot be removed, so it offers no Remove ("in W2" says why).
+          if (!elsewhere.length) {
+            const drop = button('aif-variant-remove', 'Remove', () => void remove(step, variantId));
+            drop.disabled = busy !== null;
+            drop.title = `Remove ${variant.name} from ${step.title}`;
+            actions.append(drop);
+          }
           item.append(actions);
           listNode.append(item);
         });
@@ -343,7 +360,11 @@ export function createPlanPanel(deps: PlanPanelDeps): {
         renaming = false;
         if (save && input.value.trim() && input.value.trim() !== current.name) {
           const failure = await deps.stories.renameStory(current.id, input.value);
-          if (failure) say(`Not renamed: ${failure}`, true);
+          // A success replaces an earlier refusal, which no longer applies.
+          if (failure) say(`Not renamed: ${failure.replace(/\.$/, "")}.`, true);
+          else say(`Renamed ${current.id}.`);
+        } else if (status.classList.contains('aif-version-status-error')) {
+          say('');
         }
         render();
       };
@@ -362,7 +383,8 @@ export function createPlanPanel(deps: PlanPanelDeps): {
     state.stories.forEach(story => {
       const option = el('option', '', `${story.id} · ${story.name}${story.built ? '' : ' (not built)'}`);
       option.value = story.id;
-      option.selected = story.id === state.active;
+      // While a switch waits, keep showing the workflow the user picked.
+      option.selected = story.id === (switchingTo ?? state.active);
       option.title = [story.pitch, story.path, story.last_output && `Last result: ${story.last_output}`].filter(Boolean).join('\n');
       select.append(option);
     });
@@ -370,6 +392,8 @@ export function createPlanPanel(deps: PlanPanelDeps): {
     select.addEventListener('change', async () => {
       const target = select.value;
       busy = 'story';
+      switchingTo = target;
+      if (deps.kernelBusy()) say(`Switching to ${target} once the running cell finishes…`);
       render();
       try {
         const failure = await deps.stories.switchStory(target);
@@ -377,6 +401,7 @@ export function createPlanPanel(deps: PlanPanelDeps): {
         else say(`Switched to ${target}. Its cells are in the notebook; rerun them to rebuild results.`);
       } finally {
         busy = null;
+        switchingTo = null;
         render();
       }
     });
@@ -393,8 +418,13 @@ export function createPlanPanel(deps: PlanPanelDeps): {
       compare.title = 'Run whole workflows side by side in temporary kernels and see where their results differ. The notebook is not changed.';
       storyBar.append(compare);
     }
-    if (current && !current.built) {
-      // A workflow the planner offered but nobody built yet: write only its missing cells.
+    // Steps with no code yet, or whose cell is gone from the notebook (deleted by hand).
+    const missingNow = deps.statuses();
+    const unwritten = state.storySteps.filter(stepId => !state.steps[stepId]?.variants[state.picks[stepId]]?.has_code
+      || missingNow[stepId] === 'missing').length;
+    if (current && (!current.built || unwritten) && deps.canBuild()) {
+      // A workflow the planner offered but nobody built yet, or one with a cell
+      // that failed to be created or was deleted: write or put back only its missing cells.
       const build = button('aif-plan-approve aif-story-build', `BUILD ${current.id}`, async () => {
         busy = 'build';
         render();
@@ -406,7 +436,8 @@ export function createPlanPanel(deps: PlanPanelDeps): {
         }
       });
       build.disabled = busy !== null;
-      build.title = `Write the cells ${current.id} is missing. Cells it shares with other workflows are reused.`;
+      const what = unwritten === 1 ? 'the 1 cell' : unwritten ? `the ${unwritten} cells` : 'the cells';
+      build.title = `Write ${what} ${current.id} is missing. Cells it shares with other workflows are reused.`;
       storyBar.append(build);
     }
     if (current?.pitch) storyBar.append(el('p', 'aif-story-path', current.pitch));

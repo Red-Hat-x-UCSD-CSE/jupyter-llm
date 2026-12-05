@@ -27,6 +27,7 @@ MAX_VARIANTS_PER_STEP = 26
 MAX_STORIES = 20
 MAX_UNDO = 20
 MAX_OUTPUT_CHARS = 300
+MAX_NAME_CHARS = 60
 CONTRACT_FIELDS = ("id", "title", "purpose", "agent_role", "inputs", "outputs", "depends_on")
 _STATE_KEYS = ("steps", "stories", "story_order", "active", "next_story", "request", "title")
 
@@ -310,6 +311,7 @@ def _sync_into(store: dict[str, Any], snap: Mapping[str, Any]) -> None:
         else:
             base = re.sub(r" \(edited\)( \d+)?$", "", variant["name"])
             story["picks"][step_id] = _new_variant(store, step_id, f"{base} (edited)", f"Based on {variant['name']}", cell["code"], "edit")
+            story["pitch"] = ""
             variant = step["variants"][story["picks"][step_id]]
             variant["open_edit"] = True
         variant["built_on"] = _built_on(store, story, step_id)
@@ -343,12 +345,24 @@ def warning_sources(store: Any) -> dict[str, list[dict[str, str]]]:
     story = checked["stories"].get(checked["active"] or "")
     if not story:
         return {}
+    from .planner_review import analyze_cell, _same_program
+
     picks = story["picks"]
     sources: dict[str, list[dict[str, str]]] = {}
     for step_id in story["steps"]:
         variant = checked["steps"][step_id]["variants"][picks[step_id]]
         for dep, built in (variant.get("built_on") or {}).items():
             if dep in picks and picks[dep] != built:
+                # Only warn when the change can reach this step: not for comment
+                # or formatting edits, nor for values this step does not read.
+                old_code = checked["steps"][dep]["variants"].get(built, {}).get("code")
+                new_code = checked["steps"][dep]["variants"][picks[dep]].get("code")
+                if old_code is not None and new_code is not None and variant.get("code") is not None:
+                    if _same_program(old_code, new_code):
+                        continue
+                    before, after, reader = analyze_cell(old_code), analyze_cell(new_code), analyze_cell(variant["code"])
+                    if before.analyzable and after.analyzable and reader.analyzable and not (reader.reads & (before.writes | after.writes)):
+                        continue
                 sources.setdefault(step_id, []).append({
                     "upstream": dep,
                     "built": _variant_name(checked, dep, built),
@@ -398,7 +412,8 @@ def view(store: Any) -> dict[str, Any]:
                 "built": item["built"],
                 "path": " → ".join(_variant_name(checked, step_id, item["picks"][step_id]) for step_id in item["steps"]),
                 "step_count": len(item["steps"]),
-                "last_output": next((item["outputs"][step_id] for step_id in reversed(item["steps"]) if item["outputs"].get(step_id)), ""),
+                # Only the final step's output is the workflow's result.
+                "last_output": item["outputs"].get(item["steps"][-1], "") if item["steps"] else "",
             }
             for story_id in checked["story_order"]
             for item in [checked["stories"][story_id]]
@@ -466,6 +481,8 @@ def pick(store: Any, step_id: str, variant_id: str) -> dict[str, Any]:
     prior = _state(updated)
     story["picks"][step_id] = variant_id
     story["outputs"].pop(step_id, None)
+    # The planner's pitch described the original picks; it no longer fits.
+    story["pitch"] = ""
     _close_edits(updated, step_id)
     _push_undo(updated, f"{_title(updated, step_id)} → {variant['name']}", prior)
     return updated
@@ -486,6 +503,7 @@ def add_variant(
     if select and step_id in story["steps"]:
         story["picks"][step_id] = variant_id
         story["outputs"].pop(step_id, None)
+        story["pitch"] = ""
         label = f"{_title(updated, step_id)} → {variant['name']}"
     else:
         label = f"Added {variant['name']} to {_title(updated, step_id)}"
@@ -528,7 +546,14 @@ def save_as_new(store: Any, name: str | None = None) -> dict[str, Any]:
     prior = _state(updated)
     story_id = f"W{updated['next_story']}"
     updated["next_story"] += 1
-    updated["stories"][story_id] = {**copy.deepcopy(source), "id": story_id, "name": (name or "").strip() or f"Copy of {source['id']}"}
+    given = (name or "").strip()
+    updated["stories"][story_id] = {
+        **copy.deepcopy(source), "id": story_id, "name": given or f"Copy of {source['id']}",
+        # What it was copied from, so its name can say how it differs ("W2 + Sort names").
+        "copy_of": {"id": source["id"], "steps": list(source["steps"]), "picks": dict(source["picks"])},
+        # A name the user gives (here or by renaming) is never replaced.
+        "auto_name": not given,
+    }
     updated["story_order"].append(story_id)
     updated["active"] = story_id
     _close_edits(updated)
@@ -536,14 +561,59 @@ def save_as_new(store: Any, name: str | None = None) -> dict[str, Any]:
     return updated
 
 
+def auto_name(store: Mapping[str, Any], story: Mapping[str, Any]) -> str | None:
+    """A copy's name from how it differs from what it was copied from, e.g. "W2 + Sort names".
+
+    None for a workflow that is not an unrenamed copy.
+    """
+
+    base = story.get("copy_of")
+    if not story.get("auto_name") or not isinstance(base, Mapping):
+        return None
+    base_steps, base_picks = list(base.get("steps") or []), dict(base.get("picks") or {})
+    parts: list[str] = []
+    for step_id in story["steps"]:
+        if step_id not in base_steps:
+            parts.append(_title(store, step_id))
+        elif story["picks"][step_id] != base_picks.get(step_id):
+            parts.append(store["steps"][step_id]["variants"][story["picks"][step_id]]["name"])
+    parts += [f"no {_title(store, step_id)}" for step_id in base_steps if step_id not in story["steps"] and step_id in store["steps"]]
+    return f"{base['id']} + {', '.join(parts)}" if parts else f"Copy of {base['id']}"
+
+
+def _refresh_auto_names(store: dict[str, Any]) -> None:
+    """Keep unrenamed copies named after how they differ; names stay unique."""
+
+    for story_id in store["story_order"]:
+        story = store["stories"][story_id]
+        name = auto_name(store, story)
+        if name is None:
+            continue
+        name = name[:MAX_NAME_CHARS].rstrip()
+        taken = {other["name"].lower() for other_id, other in store["stories"].items() if other_id != story_id}
+        candidate, count = name, 2
+        while candidate.lower() in taken:
+            suffix = f" ({count})"
+            candidate = name[:MAX_NAME_CHARS - len(suffix)].rstrip() + suffix
+            count += 1
+        story["name"] = candidate
+
+
 def rename_story(store: Any, story_id: str, name: str) -> dict[str, Any]:
     updated = validate_store(store)
     if story_id not in updated["stories"]:
         raise KeyError(f"Unknown workflow {story_id!r}")
-    if not name.strip():
+    clean = " ".join(name.split())[:MAX_NAME_CHARS].rstrip()
+    if not clean:
         raise ValueError("A workflow needs a name")
+    if clean == updated["stories"][story_id]["name"]:
+        return updated
+    taken = next((other for other, item in updated["stories"].items() if other != story_id and item["name"].lower() == clean.lower()), None)
+    if taken:
+        raise ValueError(f"{taken} is already called {clean!r}. Pick a different name")
     prior = _state(updated)
-    updated["stories"][story_id]["name"] = name.strip()
+    updated["stories"][story_id]["name"] = clean
+    updated["stories"][story_id]["auto_name"] = False
     _push_undo(updated, f"Renamed {story_id}", prior)
     return updated
 
@@ -833,6 +903,7 @@ def apply_operation(request: Mapping[str, Any]) -> dict[str, Any]:
             checkout = True
     else:
         raise ValueError(f"Unknown workflows operation {operation!r}")
+    _refresh_auto_names(store)
     result = view(store)
     result["migrated"] = migrated
     if notice:

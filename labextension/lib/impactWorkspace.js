@@ -1,7 +1,6 @@
 // Planner page for a cell change that affects later cells. It shows the changed
 // dependencies and lets the user continue or branch. Nothing is written to the
 // notebook until one of the decision buttons is used.
-const REVISION_BRANCH_ID = 'apply-revision';
 function el(tag, className = '', text = '') {
     const node = document.createElement(tag);
     node.className = className;
@@ -33,7 +32,8 @@ export function createImpactWorkspace(host, deps) {
         let suggestions = (saved === null || saved === void 0 ? void 0 : saved.key) === savedKey ? saved.suggestions : [];
         if (!suggestions.length)
             saved = null;
-        let rows = [];
+        // Kept for the action signatures; results are compared on the Compare workflows page.
+        const rows = [];
         let busy = false;
         const status = el('div', 'aif-version-status');
         status.setAttribute('role', 'status');
@@ -73,21 +73,11 @@ export function createImpactWorkspace(host, deps) {
             graph.append(card);
         });
         const suggestionList = el('div', 'aif-impact-suggestions');
-        const comparison = el('div', 'aif-impact-comparison');
         const center = el('div', 'aif-impact-scroll');
-        center.append(graph, suggestionList, el('span', 'aif-plan-kicker', 'COMPARE RESULTS'), comparison);
+        // Results are compared on the Compare workflows page (after TRY IN A NEW WORKFLOW).
+        center.append(graph, suggestionList);
         const graphPane = el('section', 'aif-plan-pane aif-plan-graph-pane');
         graphPane.append(el('div', 'aif-plan-pane-head', 'DEPENDENCIES'), center);
-        const renderComparison = () => {
-            const updates = new Map(suggestions.filter(item => item.include && item.changed && !item.error).map(item => [item.node.id, item.code]));
-            const branches = review.branches.map(branch => branch.id !== REVISION_BRANCH_ID ? branch : {
-                ...branch,
-                label: updates.size ? 'New workflow' : branch.label,
-                cells: branch.cells.map(cell => updates.has(String(cell.id)) ? { ...cell, code: updates.get(String(cell.id)) } : cell)
-            });
-            rows = [];
-            comparison.replaceChildren(deps.comparison(branches, [], next => { rows = next; }));
-        };
         const continueButton = button('aif-plan-approve', 'APPLY IN THIS WORKFLOW', () => {
             saved = null;
             actions.onContinue(rows);
@@ -95,15 +85,11 @@ export function createImpactWorkspace(host, deps) {
         const suggestButton = button('aif-plan-apply', 'SUGGEST DOWNSTREAM CELLS', () => void suggest());
         const createButton = button('aif-plan-apply', 'TRY IN A NEW WORKFLOW', () => void createBranch());
         createButton.hidden = true;
-        const keepButton = button('aif-plan-secondary', 'KEEP CURRENT CODE', () => {
-            saved = null;
-            actions.onKeep(rows);
-        });
         const syncButtons = () => {
             const count = suggestions.filter(item => item.include && item.changed && !item.error).length;
             createButton.textContent = count ? `NEW WORKFLOW WITH ${count} UPDATE${count === 1 ? '' : 'S'}` : 'NEW WORKFLOW WITH THIS REVISION';
             createButton.hidden = !suggestions.length && updatable.length > 0;
-            [continueButton, keepButton, back, createButton].forEach(item => { item.disabled = busy; });
+            [continueButton, back, createButton].forEach(item => { item.disabled = busy; });
             suggestButton.disabled = busy;
             suggestButton.hidden = !updatable.length;
             suggestButton.textContent = suggestions.length ? 'SUGGEST AGAIN' : 'SUGGEST DOWNSTREAM CELLS';
@@ -128,7 +114,6 @@ export function createImpactWorkspace(host, deps) {
                     include.addEventListener('change', () => {
                         item.include = include.checked;
                         syncButtons();
-                        renderComparison();
                     });
                     top.append(include);
                 }
@@ -186,7 +171,6 @@ export function createImpactWorkspace(host, deps) {
             const failed = suggestions.filter(item => item.error).length;
             setStatus(`${updates} suggested update${updates === 1 ? '' : 's'}${failed ? `, ${failed} could not be generated` : ''}. Review them before creating the new workflow.`, failed > 0);
             syncButtons();
-            renderComparison();
             suggestionList.scrollIntoView({ block: 'start' });
         }
         async function createBranch() {
@@ -217,9 +201,7 @@ export function createImpactWorkspace(host, deps) {
             branchOption.append(el('p', 'aif-version-action-note', `Hand-written cells stay as they are: ${handWritten.map(item => item.title).join(', ')}.`));
         }
         branchOption.append(suggestButton, createButton);
-        const keepOption = el('article', 'aif-impact-option');
-        keepOption.append(el('strong', '', 'Keep current code'), el('p', 'aif-plan-note', 'Leave this cell unchanged and save the revision as another variant of this step.'), keepButton);
-        decisions.append(status, branchOption, currentOption, keepOption);
+        decisions.append(status, branchOption, currentOption);
         const decisionPane = el('section', 'aif-plan-pane');
         decisionPane.append(el('div', 'aif-plan-pane-head', 'YOUR OPTIONS'), decisions);
         const columns = el('div', 'aif-plan-columns aif-impact-columns');
@@ -227,7 +209,6 @@ export function createImpactWorkspace(host, deps) {
         node.replaceChildren(header, columns);
         node.style.top = `${deps.top()}px`;
         node.hidden = false;
-        renderComparison();
         renderSuggestions();
         if (suggestions.length)
             setStatus('Your earlier suggestions and checkbox choices were kept.');

@@ -6,7 +6,7 @@
 // one variant picked for each step. The story you are on changes when you
 // change it; other stories never do.
 import { NotebookActions } from '@jupyterlab/notebook';
-import { placeCells } from './cellOrder';
+import { endInsertIndex, placeCells, rememberPlaces, untagDuplicateSteps } from './cellOrder';
 const METADATA_KEY = 'aif_stories';
 const OLD_METADATA_KEY = 'aif_version_tree';
 const MAX_OUTPUT_CHARS = 300;
@@ -41,6 +41,7 @@ export function changedCodes(base, candidate) {
     return changed;
 }
 export function createStoryManager(deps) {
+    var _a;
     const { panel, call, onActivity } = deps;
     let store = null;
     let unusable = false;
@@ -137,6 +138,8 @@ export function createStoryManager(deps) {
     const applyCheckout = (checkout) => {
         const model = sharedModel();
         const find = (key) => { var _a, _b; return (_b = (_a = managedCells().find(item => item.key === key)) === null || _a === void 0 ? void 0 : _a.index) !== null && _b !== void 0 ? _b : -1; };
+        // Before step cells go away, note which step each own cell sat above.
+        rememberPlaces(model, managedCells);
         model.transact(() => {
             var _a;
             checkout.delete
@@ -166,7 +169,7 @@ export function createStoryManager(deps) {
                 const present = managedCells();
                 const later = checkout.order.slice(checkout.order.indexOf(cell.key) + 1);
                 const next = later.map(key => present.find(item => item.key === key)).find(Boolean);
-                const index = next ? next.index : present.length ? present[present.length - 1].index + 1 : model.cells.length;
+                const index = next ? next.index : endInsertIndex(model, managedCells, checkout.order, cell.key);
                 model.insertCell(index, { cell_type: 'code', source: cell.code, metadata: { aif: cell.aif }, outputs: [], execution_count: null });
             });
         });
@@ -224,7 +227,23 @@ export function createStoryManager(deps) {
         syncTimer = window.setTimeout(() => void sync('Edited a cell'), 600);
     };
     NotebookActions.executed.connect(onExecuted);
+    // A pasted, duplicated or split step cell would otherwise count as an extra
+    // step; it becomes the user's own cell instead. Runs after the change settles.
+    let untagTimer;
+    const onCellsChanged = () => {
+        window.clearTimeout(untagTimer);
+        untagTimer = window.setTimeout(() => {
+            const model = sharedModel();
+            if (model && untagDuplicateSteps(model)) {
+                onActivity('A copy of a step cell is now your own cell. The step stays in its original cell.');
+            }
+        }, 0);
+    };
+    (_a = panel.content.model) === null || _a === void 0 ? void 0 : _a.cells.changed.connect(onCellsChanged);
+    // Also clean up copies saved in the notebook before this check existed.
+    onCellsChanged();
     panel.disposed.connect(() => {
+        window.clearTimeout(untagTimer);
         window.clearTimeout(syncTimer);
         window.clearTimeout(saveTimer);
         NotebookActions.executed.disconnect(onExecuted);
@@ -348,7 +367,7 @@ export function createStoryManager(deps) {
             var _a;
             const story = (_a = store === null || store === void 0 ? void 0 : store.stories) === null || _a === void 0 ? void 0 : _a[storyId];
             if (!story)
-                return { cells: [], missing: [], picks: {} };
+                return { cells: [], missing: [], picks: {}, order: [] };
             const live = storyId === state.active && !draftingPlan
                 ? new Map(managedCells().map(({ cell, key }) => [key, String(cell.getSource())]))
                 : new Map();
@@ -373,7 +392,7 @@ export function createStoryManager(deps) {
                 }
                 cells.push({ id: stepId, title, purpose: String(contract.purpose || ''), code: String(code), inputs: names(contract.inputs), outputs: names(contract.outputs) });
             });
-            return { cells, missing, picks: { ...(story.picks || {}) } };
+            return { cells, missing, picks: { ...(story.picks || {}) }, order: steps.filter(stepId => { var _a; return (_a = store.steps) === null || _a === void 0 ? void 0 : _a[stepId]; }) };
         },
         writeInto: (storyId, codes, variants) => plainOperation({ operation: 'write_into', story_id: storyId, codes, variants, ...(draftingPlan ? {} : { snapshot: snapshot() }) }, `${storyId}'s code not saved`),
         stepState: () => state,

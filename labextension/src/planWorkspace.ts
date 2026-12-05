@@ -73,7 +73,16 @@ export const STATUS_LABELS: Record<StepStatus, string> = {
 };
 
 type PlanDiff = { added: string[]; removed: string[]; changed: Record<string, string[]>; reordered: boolean };
-type PendingRevision = { steps: PlanStep[]; diff: PlanDiff; summary: string; decisions: PlanDecision[]; instruction: string; effects?: PlanEffects; workflows?: PlanWorkflow[] };
+// One line of what a revision does, written from the diff ("Removes ③ Print Names…").
+type PlanChange = { id: string; kind: 'added' | 'removed' | 'changed'; text: string };
+type UnaskedRemoval = { id: string; title: string; number: number };
+type PendingRevision = {
+  steps: PlanStep[]; diff: PlanDiff; summary: string; decisions: PlanDecision[]; instruction: string; effects?: PlanEffects; workflows?: PlanWorkflow[];
+  changes?: PlanChange[]; wordingOnly?: boolean; unasked?: UnaskedRemoval[];
+};
+type ChatTurn = { role: 'user' | 'planner'; text: string };
+const HISTORY_SENT = 6;
+const HISTORY_KEPT = 20;
 type KernelCall = (entryPoint: string, request: unknown, purpose: string, timeoutMs: number) => Promise<any>;
 
 const PLAN_TIMEOUT_MS = 180000;
@@ -153,10 +162,6 @@ export function createPlanWorkspace(
 
   const title = el('strong', 'aif-plan-title');
   const source = el('span', 'aif-plan-source');
-  const modeNext = button('aif-plan-mode', 'Next step', () => setMode('next'));
-  const modeFull = button('aif-plan-mode', 'Full plan', () => setMode('full'));
-  const modes = el('div', 'aif-plan-modes');
-  modes.append(modeNext, modeFull);
   const cancel = button('aif-plan-secondary', 'CLOSE', () => {
     hide();
     callbacks.onCancel();
@@ -167,11 +172,10 @@ export function createPlanWorkspace(
   });
   const newPlan = button('aif-plan-secondary', 'NEW PLAN', () => start(lastTop));
   newPlan.title = 'Ask for a different plan. Nothing changes until you approve it; approving replaces the current workflows, and Undo brings them back.';
-  const modeLabel = el('span', 'aif-plan-kicker', 'PLAN MODE');
   const header = el('header', 'aif-plan-header');
   const heading = el('div', 'aif-plan-heading');
   heading.append(el('span', 'aif-plan-kicker', 'HIGH-LEVEL PLANNER'), title);
-  header.append(heading, source, el('span', 'aif-plan-spacer'), newPlan, modeLabel, modes, cancel, approve);
+  header.append(heading, source, el('span', 'aif-plan-spacer'), newPlan, cancel, approve);
 
   const chat = el('div', 'aif-plan-chat');
   const composer = el('form', 'aif-plan-composer');
@@ -208,7 +212,8 @@ export function createPlanWorkspace(
   let draft: PlanDraft | null = null;
   let steps: PlanStep[] = [];
   let selectedId: string | null = null;
-  let mode: PlanMode = 'next';
+  // Approving always creates every cell of the plan (the one-cell-at-a-time mode was removed).
+  const mode: PlanMode = 'full';
   let pending: PendingRevision | null = null;
   let busy = false;
   let overview: PlanOverview | null = null;
@@ -219,6 +224,22 @@ export function createPlanWorkspace(
   let askedSinceStart = false;
   let workflows: PlanWorkflow[] = [];
   let selectedFlow = 0;
+  // The change requests and replies about the current plan, sent with each new request
+  // so a follow-up ("now instead…") makes sense. Kept while the plan stays the same.
+  let chatLog: ChatTurn[] = [];
+  let chatLogFor = '';
+  // Set while the planner waits for the answer to its question.
+  let answering: { instruction: string; question: string } | null = null;
+  const remember = (role: ChatTurn['role'], text: string): void => {
+    chatLog.push({ role, text });
+    if (chatLog.length > HISTORY_KEPT) chatLog.shift();
+  };
+  const resetChatLog = (forRequest: string): void => {
+    if (forRequest === chatLogFor) return;
+    chatLog = [];
+    chatLogFor = forRequest;
+    answering = null;
+  };
 
   const variantsOf = (step: PlanStep): PlanVariant[] => step.variants?.length ? step.variants : [{ id: 'main', name: step.title, description: '' }];
   const offering = (): boolean => !overview && !starting && workflows.length > 1;
@@ -240,10 +261,6 @@ export function createPlanWorkspace(
 
   const syncControls = (): void => {
     const openDecisions = overview ? 0 : decisions.filter(item => !item.answer && !item.skipped).length;
-    modeNext.classList.toggle('aif-plan-mode-on', mode === 'next');
-    modeFull.classList.toggle('aif-plan-mode-on', mode === 'full');
-    modeLabel.hidden = Boolean(overview) || starting;
-    modes.hidden = Boolean(overview) || starting;
     addStep.hidden = Boolean(overview) || starting;
     newPlan.hidden = starting;
     newPlan.disabled = busy || Boolean(pending);
@@ -254,12 +271,12 @@ export function createPlanWorkspace(
     message.setAttribute('aria-label', placeholder);
     approve.hidden = starting || (Boolean(overview) && !overview?.nextTitle);
     approve.textContent = overview
-      ? `CREATE NEXT CELL · ${overview.nextTitle || ''}`
+      ? 'CREATE MISSING CELLS'
       : openDecisions
         ? `ANSWER ${openDecisions} DECISION${openDecisions === 1 ? '' : 'S'}`
         : workflows.length
-          ? (mode === 'next' ? `BUILD W${selectedFlow + 1} · CREATE FIRST CELL` : `BUILD W${selectedFlow + 1} · CREATE ${flowSteps(selectedFlow).length} CELLS`)
-          : mode === 'next' ? 'APPROVE · CREATE FIRST CELL' : `APPROVE · CREATE ${steps.length} CELLS`;
+          ? `BUILD W${selectedFlow + 1} · CREATE ${flowSteps(selectedFlow).length} CELLS`
+          : `APPROVE · CREATE ${steps.length} CELLS`;
     approve.disabled = busy || Boolean(pending) || !steps.length || (!overview && openDecisions > 0);
     if (overview) {
       const total = steps.length;
@@ -269,15 +286,8 @@ export function createPlanWorkspace(
     addStep.disabled = busy || Boolean(pending);
     send.disabled = busy || Boolean(pending);
     message.disabled = busy || Boolean(pending);
-    modeNext.disabled = busy;
-    modeFull.disabled = busy;
     cancel.disabled = busy;
   };
-
-  function setMode(next: PlanMode): void {
-    mode = next;
-    syncControls();
-  }
 
   const drawEdges = (shown: PlanStep[]): void => {
     const canvas = graph.querySelector('.aif-plan-canvas') as HTMLElement | null;
@@ -528,16 +538,80 @@ export function createPlanWorkspace(
     callbacks.onPlanChange(steps, 'Added a step', decisions);
   }
 
+  // Puts a step the revision dropped (and the user did not ask to drop) back in place.
+  const keepStep = async (revision: PendingRevision, stepId: string, card: HTMLElement): Promise<void> => {
+    const original = steps.find(step => step.id === stepId);
+    if (!original || busy) return;
+    const earlier = steps.slice(0, steps.indexOf(original)).map(step => step.id);
+    const anchor = [...earlier].reverse().find(id => revision.steps.some(step => step.id === id));
+    const at = anchor ? revision.steps.findIndex(step => step.id === anchor) + 1 : 0;
+    const before = new Set(revision.steps.slice(0, at).map(step => step.id));
+    const next: PendingRevision = {
+      ...revision,
+      steps: [...revision.steps.slice(0, at), { ...original, depends_on: original.depends_on.filter(id => before.has(id)) }, ...revision.steps.slice(at)],
+      diff: { ...revision.diff, removed: revision.diff.removed.filter(id => id !== stepId) },
+      changes: (revision.changes || []).filter(change => !(change.kind === 'removed' && change.id === stepId)),
+      unasked: (revision.unasked || []).filter(item => item.id !== stepId)
+    };
+    next.summary = (next.changes || []).map(change => change.text).join('; ') || 'No change';
+    next.workflows = revision.workflows?.map((workflow, index) => workflow.picks[stepId] ? workflow : {
+      ...workflow,
+      picks: { ...workflow.picks, [stepId]: workflows[index]?.picks[stepId] || original.variants?.[0]?.id || 'main' }
+    });
+    if (overview) {
+      try {
+        next.effects = await call('plan_effects_in_notebook', { before: steps, after: next.steps, cell_keys: overview.cellKeys }, 'plan effects', 30000) as PlanEffects;
+      } catch (error) {
+        say(`Could not keep ${original.title}: ${error instanceof Error ? error.message : 'the kernel did not answer'}`, 'error');
+        return;
+      }
+    }
+    card.remove();
+    if (!next.changes?.length) {
+      pending = null;
+      say(`Kept ${original.title}. That leaves nothing to change.`);
+      remember('planner', `Kept ${original.title}; nothing left to change.`);
+      renderAll();
+      return;
+    }
+    showRevision(next);
+  };
+
+  // The planner could not tell what was meant: one question, with answers to click.
+  // answers[i], when given, is the whole request rewritten for option i (e.g. the right step number).
+  const showQuestion = (question: string, options: string[], instruction: string, answers: string[] = []): void => {
+    const item = say(question);
+    answering = { instruction, question };
+    remember('planner', question);
+    if (!options.length) return;
+    const row = el('div', 'aif-plan-actions');
+    options.forEach((option, index) => row.append(button('aif-plan-secondary', option, () => {
+      if (busy || answering?.question !== question) return;
+      row.querySelectorAll('button').forEach(node => { (node as HTMLButtonElement).disabled = true; });
+      message.value = option;
+      void revise(answers[index]);
+    })));
+    item.append(row);
+  };
+
   const showRevision = (revision: PendingRevision): void => {
     pending = revision;
     const card = el('div', 'aif-plan-message aif-plan-message-ai');
-    card.append(el('p', '', revision.summary));
+    card.append(el('p', '', 'This change:'));
     const list = el('ul', 'aif-plan-diff');
-    revision.diff.added.forEach(id => list.append(el('li', 'aif-plan-diff-added', `+ Add ${id}`)));
-    Object.entries(revision.diff.changed).forEach(([id, fields]) => list.append(el('li', 'aif-plan-diff-changed', `~ Change ${id}: ${fields.join(', ')}`)));
-    revision.diff.removed.forEach(id => list.append(el('li', 'aif-plan-diff-removed', `− Remove ${id}`)));
-    if (revision.diff.reordered) list.append(el('li', 'aif-plan-diff-changed', '~ Reorder steps'));
+    const mark = { added: '+', removed: '−', changed: '~' } as const;
+    (revision.changes || []).forEach(change => list.append(el('li', `aif-plan-diff-${change.kind}`, `${mark[change.kind]} ${change.text}`)));
     card.append(list);
+    if (revision.wordingOnly) {
+      card.append(el('p', 'aif-plan-note', 'This only renames steps: no step is added, removed or rewritten. If you meant more, say which step and what it should do, e.g. "in step 3, sort the names".'));
+    }
+    (revision.unasked || []).forEach(item => {
+      const warn = el('p', 'aif-plan-unasked', `⚠ Also removes ${'①②③④⑤⑥⑦⑧⑨⑩'[item.number - 1] || `(${item.number})`} ${item.title}. You did not ask for that.`);
+      const keep = button('aif-plan-secondary aif-plan-keep', 'KEEP IT', () => void keepStep(revision, item.id, card));
+      keep.title = `Keep ${item.title} in the revised plan`;
+      warn.append(keep);
+      card.append(warn);
+    });
     const stepTitle = (id: string): string => [...revision.steps, ...steps].find(step => step.id === id)?.title || id;
     if (revision.effects) {
       const effects = el('ul', 'aif-plan-diff');
@@ -550,6 +624,7 @@ export function createPlanWorkspace(
     const actions = el('div', 'aif-plan-actions');
     const finish = (note: string): void => {
       actions.replaceChildren(el('span', 'aif-plan-resolved', note));
+      remember('planner', note.startsWith('DISCARDED') ? 'The user discarded that change.' : `The user applied: ${revision.summary}`);
       pending = null;
       renderAll();
     };
@@ -567,6 +642,8 @@ export function createPlanWorkspace(
         buttons.forEach(item => { item.disabled = false; });
         say(`Nothing was changed. ${problem}`, 'error');
         syncControls();
+      } else {
+        remember('planner', `The user applied: ${revision.summary}`);
       }
     };
     const applyDraft = button('aif-plan-apply', 'APPLY', () => {
@@ -625,36 +702,60 @@ export function createPlanWorkspace(
     }
   };
 
-  const revise = async (): Promise<void> => {
+  // rewritten: the full request to send instead of combining the typed answer with the question.
+  const revise = async (rewritten?: string): Promise<void> => {
     if (starting) return ask();
     const instruction = message.value.trim();
     if (!instruction || busy || pending) return;
     message.value = '';
     say(instruction, 'user');
+    // An answer to the planner's question goes with the request it was about,
+    // and the planner may not ask again.
+    const asked = answering;
+    answering = null;
+    const sent = asked && rewritten ? rewritten
+      : asked ? `${asked.instruction} (You asked: "${asked.question}" Answer: ${instruction})` : instruction;
+    // A rewritten answer says everything itself; with the earlier turns attached,
+    // the 7B model renamed the step instead of removing it.
+    const history = asked && rewritten ? [] : chatLog.slice(-HISTORY_SENT);
+    remember('user', instruction);
     const thinking = say('Reassessing the plan…');
     setBusy(true);
     try {
-      const payload = overview ? { request, steps, instruction, cell_keys: overview.cellKeys } : { request, steps, instruction, workflows };
+      const base = { request, steps, instruction: sent, history, allow_question: !asked };
+      const payload = overview ? { ...base, cell_keys: overview.cellKeys } : { ...base, workflows };
       const result = await call('revise_plan_in_notebook', payload, 'plan revision', PLAN_TIMEOUT_MS);
       thinking.remove();
+      if (result.kind === 'question') {
+        showQuestion(String(result.question), (result.options || []).map(String), sent, (result.answers || []).map(String));
+        return;
+      }
       const diff = result.diff as PlanDiff;
       if (!diff.added.length && !diff.removed.length && !Object.keys(diff.changed).length && !diff.reordered) {
-        say('That request would not change the plan.');
+        const nothing = 'The planner returned the same plan, so nothing would change. Try naming the step and what it should do, e.g. "in step 3, sort the names".';
+        say(nothing);
+        remember('planner', 'The planner returned the same plan; nothing changed.');
         return;
       }
       busy = false;
+      const summary = String(result.summary);
+      remember('planner', `Proposed: ${summary}`);
       showRevision({
         steps: result.steps,
         diff,
-        summary: String(result.summary),
+        summary,
         decisions: (result.decisions || []) as PlanDecision[],
         instruction,
         effects: result.effects as PlanEffects | undefined,
-        workflows: (result.workflows || undefined) as PlanWorkflow[] | undefined
+        workflows: (result.workflows || undefined) as PlanWorkflow[] | undefined,
+        changes: (result.changes || []) as PlanChange[],
+        wordingOnly: Boolean(result.wording_only),
+        unasked: (result.unasked_removals || []) as UnaskedRemoval[]
       });
     } catch (error) {
       thinking.remove();
       say(`The plan is unchanged. ${error instanceof Error ? error.message : 'The planner did not respond.'}`, 'error');
+      remember('planner', 'The planner did not answer.');
     } finally {
       setBusy(false);
     }
@@ -716,6 +817,9 @@ export function createPlanWorkspace(
   function start(top: number): void {
     starting = true;
     askedSinceStart = false;
+    chatLog = [];
+    chatLogFor = '';
+    answering = null;
     workflows = [];
     lastTop = top;
     overview = null;
@@ -738,6 +842,7 @@ export function createPlanWorkspace(
 
   const open = (nextRequest: string, nextDraft: PlanDraft, top: number): void => {
     starting = false;
+    resetChatLog(nextRequest);
     workflows = (nextDraft.workflows || []).map(workflow => ({ ...workflow, picks: { ...workflow.picks } }));
     selectedFlow = 0;
     lastTop = top;
@@ -787,6 +892,10 @@ export function createPlanWorkspace(
     chat.replaceChildren();
     if (nextRequest) say(nextRequest, 'user');
     say('This is your approved plan. Select a step to see its status, or ask for a change below. You will see what happens to your cells before anything is applied.');
+    // Coming back to the same plan shows the recent conversation about it.
+    resetChatLog(nextRequest);
+    answering = null;
+    chatLog.slice(-HISTORY_SENT).forEach(turn => say(turn.text, turn.role === 'user' ? 'user' : 'ai'));
     if (note) say(note);
     node.style.top = `${top}px`;
     node.hidden = false;

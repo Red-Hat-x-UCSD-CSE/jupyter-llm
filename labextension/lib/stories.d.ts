@@ -80,6 +80,7 @@ export type WorkflowCode = {
     cells: WorkflowStepCode[];
     missing: UnwrittenStep[];
     picks: Record<string, string>;
+    order: string[];
 };
 type StoryDeps = {
     panel: NotebookPanel;

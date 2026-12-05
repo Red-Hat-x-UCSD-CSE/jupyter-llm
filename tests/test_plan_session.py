@@ -309,3 +309,88 @@ class WorkflowDraftTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RevisionConversationTests(unittest.TestCase):
+    """Follow-ups, step numbers, grounded summaries, unasked removals and questions back."""
+
+    def plan(self):
+        return [
+            step("load-data", title="Load Data", outputs=["scores"]),
+            step("compute-average", ["load-data"], title="Compute the Class's Typical Score", outputs=["average"]),
+            step("filter-above-average", ["compute-average"], title="Print Names of Students Above Average"),
+            step("print-cell-result", ["filter-above-average"], title="Print Cell Result"),
+        ]
+
+    def test_prompt_numbers_steps_and_carries_history(self):
+        planner = FakePlanner({"steps": self.plan()[:3]})
+        revise_plan(planner, request="r", steps=self.plan(), instruction="now instead sort them",
+                    history=[{"role": "user", "text": "print students above average"}, {"role": "planner", "text": "Adds ③ Print"}])
+        prompt = planner.prompts[0]
+        self.assertIn("Step 3 (id filter-above-average): Print Names of Students Above Average", prompt)
+        self.assertIn("User: print students above average", prompt)
+        self.assertIn("Planner: Adds ③ Print", prompt)
+
+    def test_history_keeps_only_recent_turns(self):
+        planner = FakePlanner({"steps": self.plan()})
+        history = [{"role": "user", "text": f"turn {index}"} for index in range(10)]
+        revise_plan(planner, request="r", steps=self.plan(), instruction="rename load", history=history)
+        self.assertNotIn("turn 3", planner.prompts[0])
+        self.assertIn("turn 9", planner.prompts[0])
+
+    def test_summary_comes_from_the_diff_with_numbers(self):
+        reply = {"summary": "Start with the Compute and Identify workflow.", "steps": self.plan()[:2] + [
+            step("sort-names", ["compute-average"], title="Sort Names"),
+            {**self.plan()[3], "depends_on": ["sort-names"]}]}
+        result = revise_plan(FakePlanner(reply), request="r", steps=self.plan(), instruction="remove step 3 and add a sort step")
+        texts = [line["text"] for line in result["changes"]]
+        self.assertIn("Removes ③ Print Names of Students Above Average", texts)
+        self.assertIn("Adds ③ Sort Names", texts)
+        self.assertNotIn("Compute and Identify", result["summary"])
+        self.assertEqual(result["kind"], "plan")
+
+    def test_removal_the_user_did_not_ask_for_is_flagged(self):
+        reply = {"steps": self.plan()[:3] + [step("sort-names", ["filter-above-average"], title="Sort Names")]}
+        result = revise_plan(FakePlanner(reply), request="r", steps=self.plan(), instruction="add a step that sorts them alphabetically")
+        self.assertEqual([item["id"] for item in result["unasked_removals"]], ["print-cell-result"])
+        self.assertEqual(result["unasked_removals"][0]["number"], 4)
+
+    def test_removal_named_by_number_title_or_last_is_not_flagged(self):
+        for instruction in ("remove step 3", "remove the step that prints names above average", "drop the third step"):
+            reply = {"steps": [self.plan()[0], self.plan()[1], {**self.plan()[3], "depends_on": ["compute-average"]}]}
+            result = revise_plan(FakePlanner(reply), request="r", steps=self.plan(), instruction=instruction)
+            self.assertEqual(result["unasked_removals"], [], instruction)
+        result = revise_plan(FakePlanner({"steps": self.plan()[:3]}), request="r", steps=self.plan(), instruction="delete the last step")
+        self.assertEqual(result["unasked_removals"], [])
+
+    def test_wording_only_change_is_marked(self):
+        renamed = self.plan()
+        renamed[2] = {**renamed[2], "title": "Filter Students Above Average"}
+        result = revise_plan(FakePlanner({"steps": renamed}), request="r", steps=self.plan(), instruction="sort them first")
+        self.assertTrue(result["wording_only"])
+        self.assertIn("Renames ③ Print Names of Students Above Average → Filter Students Above Average", result["summary"])
+
+    def test_missing_step_number_asks_without_calling_the_model(self):
+        planner = FakePlanner()
+        result = revise_plan(planner, request="r", steps=self.plan(), instruction="remove step 7")
+        self.assertEqual(result["kind"], "question")
+        self.assertIn("no step 7", result["question"])
+        self.assertEqual(result["options"][0], "① Load Data")
+        self.assertEqual(result["answers"][2], "remove step 3 (Print Names of Students Above Average)")
+        self.assertEqual(planner.prompts, [])
+
+    def test_model_question_is_returned(self):
+        reply = {"question": "Sort the names before or after filtering?", "options": ["Before", "After", "", "x", "y", "z"]}
+        planner = FakePlanner(reply)
+        result = revise_plan(planner, request="r", steps=self.plan(), instruction="sort them")
+        self.assertEqual(result, {"kind": "question", "question": "Sort the names before or after filtering?", "options": ["Before", "After", "x", "y"]})
+        self.assertIn('"question"', planner.prompts[0])
+
+    def test_answering_a_question_forbids_another(self):
+        planner = FakePlanner({"question": "Again?"}, {"steps": self.plan()})
+        result = revise_plan(planner, request="r", steps=self.plan(), instruction="sort them (answer: after)", allow_question=False)
+        self.assertEqual(result["kind"], "plan")
+        self.assertIn("answered your question", planner.prompts[0])
+        # Out-of-range numbers are not asked about either.
+        result = revise_plan(FakePlanner({"steps": self.plan()}), request="r", steps=self.plan(), instruction="step 9", allow_question=False)
+        self.assertEqual(result["kind"], "plan")

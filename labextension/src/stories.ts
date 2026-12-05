@@ -8,7 +8,7 @@
 
 import { NotebookActions, NotebookPanel } from '@jupyterlab/notebook';
 
-import { placeCells } from './cellOrder';
+import { endInsertIndex, placeCells, rememberPlaces, untagDuplicateSteps } from './cellOrder';
 import { DecisionPoint, PlanDecision, PlanStep } from './planWorkspace';
 
 const METADATA_KEY = 'aif_stories';
@@ -40,7 +40,8 @@ export type VariantSource = 'plus-ai' | 'plus-blank' | 'refine' | 'review' | 'ed
 export type WorkflowStepCode = { id: string; title: string; purpose: string; code: string; inputs: string[]; outputs: string[] };
 // A step of a workflow that has no code yet, with what the cell AI needs to write it.
 export type UnwrittenStep = { contract: Record<string, any>; approach?: string; before: string[] };
-export type WorkflowCode = { cells: WorkflowStepCode[]; missing: UnwrittenStep[]; picks: Record<string, string> };
+// `order` is every step id in the workflow's order, written or not.
+export type WorkflowCode = { cells: WorkflowStepCode[]; missing: UnwrittenStep[]; picks: Record<string, string>; order: string[] };
 
 type Checkout = {
   delete: string[];
@@ -217,6 +218,8 @@ export function createStoryManager(deps: StoryDeps): StoryManager {
   const applyCheckout = (checkout: Checkout): void => {
     const model = sharedModel();
     const find = (key: string): number => managedCells().find(item => item.key === key)?.index ?? -1;
+    // Before step cells go away, note which step each own cell sat above.
+    rememberPlaces(model, managedCells);
     model.transact(() => {
       checkout.delete
         .map(find)
@@ -243,7 +246,7 @@ export function createStoryManager(deps: StoryDeps): StoryManager {
         const present = managedCells();
         const later = checkout.order.slice(checkout.order.indexOf(cell.key) + 1);
         const next = later.map(key => present.find(item => item.key === key)).find(Boolean);
-        const index = next ? next.index : present.length ? present[present.length - 1].index + 1 : model.cells.length;
+        const index = next ? next.index : endInsertIndex(model, managedCells, checkout.order, cell.key);
         model.insertCell(index, { cell_type: 'code', source: cell.code, metadata: { aif: cell.aif }, outputs: [], execution_count: null });
       });
     });
@@ -297,7 +300,23 @@ export function createStoryManager(deps: StoryDeps): StoryManager {
     syncTimer = window.setTimeout(() => void sync('Edited a cell'), 600);
   };
   NotebookActions.executed.connect(onExecuted);
+  // A pasted, duplicated or split step cell would otherwise count as an extra
+  // step; it becomes the user's own cell instead. Runs after the change settles.
+  let untagTimer: number | undefined;
+  const onCellsChanged = (): void => {
+    window.clearTimeout(untagTimer);
+    untagTimer = window.setTimeout(() => {
+      const model = sharedModel();
+      if (model && untagDuplicateSteps(model)) {
+        onActivity('A copy of a step cell is now your own cell. The step stays in its original cell.');
+      }
+    }, 0);
+  };
+  panel.content.model?.cells.changed.connect(onCellsChanged);
+  // Also clean up copies saved in the notebook before this check existed.
+  onCellsChanged();
   panel.disposed.connect(() => {
+    window.clearTimeout(untagTimer);
     window.clearTimeout(syncTimer);
     window.clearTimeout(saveTimer);
     NotebookActions.executed.disconnect(onExecuted);
@@ -406,7 +425,7 @@ export function createStoryManager(deps: StoryDeps): StoryManager {
     // `missing` lists steps that have no code yet (a workflow not fully built).
     workflowCells: storyId => {
       const story = store?.stories?.[storyId];
-      if (!story) return { cells: [], missing: [], picks: {} };
+      if (!story) return { cells: [], missing: [], picks: {}, order: [] };
       const live = storyId === state.active && !draftingPlan
         ? new Map(managedCells().map(({ cell, key }) => [key, String(cell.getSource())]))
         : new Map<string, string>();
@@ -429,7 +448,7 @@ export function createStoryManager(deps: StoryDeps): StoryManager {
         }
         cells.push({ id: stepId, title, purpose: String(contract.purpose || ''), code: String(code), inputs: names(contract.inputs), outputs: names(contract.outputs) });
       });
-      return { cells, missing, picks: { ...(story.picks || {}) } };
+      return { cells, missing, picks: { ...(story.picks || {}) }, order: steps.filter(stepId => store.steps?.[stepId]) };
     },
     writeInto: (storyId, codes, variants) => plainOperation(
       { operation: 'write_into', story_id: storyId, codes, variants, ...(draftingPlan ? {} : { snapshot: snapshot() }) },

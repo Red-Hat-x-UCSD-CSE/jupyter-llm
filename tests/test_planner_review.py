@@ -286,6 +286,87 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(runs["w1"]["printed"], "3")
         self.assertIn("NameError", runs["w2"]["printed"])
 
+    def test_equal_values_get_equal_fingerprints_across_processes(self):
+        import subprocess, sys
+        # A set of strings is ordered differently in each process (hash randomization).
+        code = ("from jupyter_ai_first.planner_review import summarize_value; "
+                "print(summarize_value({'Ana', 'Ben', 'Cal', 'Dee', 'Eli'})['fingerprint'])")
+        digests = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip() for _ in range(4)}
+        self.assertEqual(len(digests), 1)
+
+    def test_numpy_number_and_python_number_are_same(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from jupyter_ai_first.planner_review import summarize_value
+        same = lambda a, b: summarize_value(a)["fingerprint"] == summarize_value(b)["fingerprint"]
+        self.assertTrue(same(85.0, np.float64(85.0)))
+        self.assertTrue(same(85, 85.0))
+        self.assertTrue(same({"a": [1.0, {2, 3}]}, {"a": [np.int64(1), {3, 2}]}))
+        self.assertFalse(same(85.0, 85.5))
+        self.assertFalse(same([1, 2], (1, 2)))
+
+    def test_modules_and_functions_are_not_compared(self):
+        import statistics
+        from jupyter_ai_first.planner_review import summarize_namespace
+        self.assertEqual(list(summarize_namespace({"statistics": statistics, "f": len, "x": 1}, ["statistics", "f", "x"])), ["x"])
+
+    def test_compare_kernels_start_with_the_same_random_seed(self):
+        import subprocess, sys
+        bootstraps = []
+
+        def factory(bootstrap):
+            bootstraps.append(bootstrap)
+            return InProcessExecutor(None)
+
+        code = "import random\nsample = [random.random() for _ in range(3)]"
+        branches = [ImplementationBranch(id=i, label=i, hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code=code)]) for i in ("a", "b")]
+        run_comparison(branches, namespace={}, executor_factory=factory)
+        # Each real compare kernel is its own process: the same start gives the same draws.
+        outputs = {subprocess.run([sys.executable, "-c", f"{boot}\n{code}\nprint(sample)"], capture_output=True, text=True, check=True).stdout
+                   for boot in bootstraps}
+        self.assertEqual(len(bootstraps), 2)
+        self.assertEqual(len(outputs), 1)
+
+    def test_failing_step_is_named_in_the_error(self):
+        from jupyter_ai_first.execution import JupyterBranchExecutor
+        branch = ImplementationBranch(id="b", label="B", hypothesis="", cells=[
+            GeneratedCell(id="a", title="Load", purpose="", code="x = 1"),
+            GeneratedCell(id="c", title="Compute average", purpose="", code="y = 1 / 0"),
+        ])
+        result = run_comparison([branch], namespace={}, names=["x"])
+        self.assertIn("Compute average", result["runs"][0]["error"])
+        self.assertIn("ZeroDivisionError", result["runs"][0]["error"])
+
+    def test_uncopyable_value_does_not_stop_steps_that_do_not_need_it(self):
+        import threading
+        branch = ImplementationBranch(id="b", label="B", hypothesis="", cells=[
+            GeneratedCell(id="c", title="Mean", purpose="", code="m = sum(nums) / len(nums)"),
+            GeneratedCell(id="d", title="Log", purpose="", code="lock.acquire()"),
+        ])
+        result = run_comparison([branch], namespace={"nums": [1, 3], "lock": threading.Lock()}, names=["m"], executor_factory=InProcessExecutor)
+        run = result["runs"][0]
+        # The run stops at the step that needs the lock, and says why; values made before it are kept.
+        self.assertEqual(run["status"], "error")
+        self.assertIn("lock", run["error"])
+        self.assertEqual(run["outputs"]["m"]["summary"], "2.0")
+
+    def test_notebook_function_is_copied_by_its_source(self):
+        namespace = {}
+        exec("def double(v):\n    return v * 2\n", namespace)
+        namespace["double"].__module__ = "__main__"
+        from jupyter_ai_first import planner_review
+        original = planner_review._function_source
+        planner_review._function_source = lambda fn: "def double(v):\n    return v * 2\n"
+        try:
+            branch = ImplementationBranch(id="b", label="B", hypothesis="", cells=[GeneratedCell(id="c", title="c", purpose="", code="y = double(4)")])
+            result = run_comparison([branch], namespace=namespace, names=["y"], executor_factory=InProcessExecutor)
+        finally:
+            planner_review._function_source = original
+        self.assertEqual(result["runs"][0]["status"], "ok")
+        self.assertEqual(result["runs"][0]["outputs"]["y"]["summary"], "8")
+
     def test_required_names_excludes_values_made_by_the_branch(self):
         cells = [GeneratedCell(id="a", title="a", purpose="", code="b = raw"), GeneratedCell(id="c", title="c", purpose="", code="d = b")]
         self.assertEqual(required_names(cells), ["raw"])

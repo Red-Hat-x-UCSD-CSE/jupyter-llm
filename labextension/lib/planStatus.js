@@ -26,8 +26,10 @@ export function computeStepStatuses(steps, cells, runs) {
             if (!dependency)
                 return false;
             const state = statusOf(dependency);
+            // An input step with no cell yet: this step's values came from somewhere
+            // else (often another workflow), so they cannot be up to date.
             if (state === 'missing')
-                return false;
+                return true;
             const dependencyRun = runs.get(((_a = byStep.get(id)) === null || _a === void 0 ? void 0 : _a.id) || '');
             return state === 'stale' || !dependencyRun || dependencyRun.order > run.order;
         });

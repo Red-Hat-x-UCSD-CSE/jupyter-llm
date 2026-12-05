@@ -53,7 +53,6 @@ export type ImpactRequest = {
 };
 export type ImpactActions = {
     onContinue: (rows: ImpactResultRow[]) => void;
-    onKeep: (rows: ImpactResultRow[]) => void;
     onBranch: (updates: Record<string, string>, rows: ImpactResultRow[]) => Promise<string | null>;
     onBack: () => void;
 };
@@ -63,7 +62,6 @@ export declare function createImpactWorkspace(host: HTMLElement, deps: {
         summary: string;
         changed: boolean;
     }>;
-    comparison: (branches: ImpactBranch[], names: string[], onResults: (rows: ImpactResultRow[]) => void) => HTMLElement;
     top: () => number;
 }): {
     open: (request: ImpactRequest, actions: ImpactActions) => () => void;

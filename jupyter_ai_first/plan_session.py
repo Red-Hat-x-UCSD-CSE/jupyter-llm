@@ -31,6 +31,19 @@ MAX_DECISIONS = 3
 MAX_DECISION_OPTIONS = 4
 MAX_VARIANTS = 3
 MAX_WORKFLOWS = 3
+MAX_HISTORY_TURNS = 6
+MAX_QUESTION_OPTIONS = 4
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"
+_ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8}
+# Words that say nothing about which step is meant.
+_FILLER = frozenset({
+    "the", "a", "an", "of", "and", "or", "to", "for", "with", "in", "on", "by", "it", "its", "this", "that",
+    "step", "steps", "cell", "data", "into", "from", "then", "them", "each", "all",
+})
+_FIELD_WORDS = {
+    "purpose": "what it does", "inputs": "what it uses", "outputs": "what it makes",
+    "depends_on": "which steps it needs", "agent_role": "its specialist",
+}
 _DECISION_PREFIX = "User decision ("
 _STEP_FIELDS = ("title", "purpose", "agent_role", "inputs", "outputs", "depends_on")
 _IGNORED_NAMES = frozenset({"In", "Out", "get_ipython", "exit", "quit", "display"})
@@ -350,7 +363,9 @@ def notebook_context(namespace: Mapping[str, Any]) -> list[str]:
     return described
 
 
-def _ask_for_plan(provider: Any, user_prompt: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _ask_for_plan(provider: Any, user_prompt: str, allow_question: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Ask for a plan. With allow_question, a reply that is only a question comes back with no steps."""
+
     prompt = user_prompt
     problem = "the model returned no usable plan"
     for _attempt in range(2):
@@ -362,6 +377,8 @@ def _ask_for_plan(provider: Any, user_prompt: str) -> tuple[dict[str, Any], list
                 ),
                 user=prompt,
             )
+            if allow_question and not payload.get("steps") and str(payload.get("question") or "").strip():
+                return payload, []
             steps = normalize_steps(payload.get("steps"))
             errors = validate_steps(steps)
             if not errors:
@@ -409,6 +426,94 @@ def draft_plan(provider: LLMProvider, request: str, context: Sequence[str] = ())
     }
 
 
+def _number(index: int) -> str:
+    return _CIRCLED[index] if index < len(_CIRCLED) else f"({index + 1})"
+
+
+def _words(text: str) -> set[str]:
+    return {word for word in re.findall(r"[a-z0-9]+", text.lower()) if word not in _FILLER and len(word) > 2}
+
+
+def _numbers_named(instruction: str, total: int) -> set[int]:
+    """Step numbers the request names, counting from 1: "step 3", "third step", "last step"."""
+
+    text = instruction.lower()
+    named = {int(match) for match in re.findall(r"\bstep\s*#?\s*(\d+)", text)}
+    named |= {int(match) for match in re.findall(r"(?:^|[^\w])(\d+)(?:st|nd|rd|th)\s+step", text)}
+    named |= {number for word, number in _ORDINALS.items() if re.search(rf"\b{word}\s+step", text)}
+    if re.search(r"\b(last|final)\s+step", text):
+        named.add(total)
+    return named
+
+
+def _mentions_step(instruction: str, step: Mapping[str, Any], number: int, total: int) -> bool:
+    """Whether the request names this step, by number or by the words of its title."""
+
+    if number in _numbers_named(instruction, total):
+        return True
+    title = _words(f"{step.get('title', '')} {str(step.get('id', '')).replace('-', ' ')}")
+    said = _words(instruction)
+    hits = len(title & said)
+    return bool(title) and hits >= min(2, len(title))
+
+
+def missing_step_question(instruction: str, steps: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """A question when the request names a step number the plan does not have."""
+
+    total = len(steps)
+    wrong = sorted(number for number in _numbers_named(instruction, total) if number < 1 or number > total)
+    if not wrong or not steps:
+        return None
+    shown = list(enumerate(steps))[:MAX_QUESTION_OPTIONS]
+    pattern = re.compile(rf"\bstep\s*#?\s*{wrong[0]}\b", re.IGNORECASE)
+    return {
+        "kind": "question",
+        "question": f"The plan has {total} step{'s' if total != 1 else ''}, so there is no step {wrong[0]}. Which step did you mean?",
+        "options": [f"{_number(index)} {step.get('title') or step.get('id')}" for index, step in shown],
+        # Picking an option resends the request with the right step in it: a small
+        # model shown "step 7" plus an answer still looks for step 7.
+        "answers": [
+            pattern.sub(f"step {index + 1} ({step.get('title') or step.get('id')})", instruction)
+            if pattern.search(instruction) else f"{instruction} (I mean step {index + 1}: {step.get('title') or step.get('id')})"
+            for index, step in shown
+        ],
+    }
+
+
+def change_lines(
+    before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]], diff: Mapping[str, Any],
+) -> list[dict[str, str]]:
+    """What a revision does, in plain words with step numbers, built from the diff, not from the model's reply."""
+
+    old_index = {step["id"]: index for index, step in enumerate(before)}
+    new_index = {step["id"]: index for index, step in enumerate(after)}
+    old = {step["id"]: step for step in before}
+    new = {step["id"]: step for step in after}
+    lines: list[dict[str, str]] = []
+    for step_id in diff.get("removed") or []:
+        lines.append({"id": step_id, "kind": "removed", "text": f"Removes {_number(old_index[step_id])} {old[step_id].get('title')}"})
+    for step_id in diff.get("added") or []:
+        lines.append({"id": step_id, "kind": "added", "text": f"Adds {_number(new_index[step_id])} {new[step_id].get('title')}"})
+    for step_id, fields in (diff.get("changed") or {}).items():
+        label = f"{_number(new_index[step_id])} {new[step_id].get('title')}"
+        if "title" in fields:
+            lines.append({"id": step_id, "kind": "changed", "text": f"Renames {_number(new_index[step_id])} {old[step_id].get('title')} → {new[step_id].get('title')}"})
+        rest = [_FIELD_WORDS[field] for field in fields if field in _FIELD_WORDS]
+        if rest:
+            lines.append({"id": step_id, "kind": "changed", "text": f"Changes {label}: {', '.join(rest)}"})
+    if diff.get("reordered"):
+        lines.append({"id": "", "kind": "changed", "text": "Puts the steps in a new order"})
+    return lines
+
+
+def _history_text(history: Sequence[Mapping[str, Any]]) -> str:
+    turns = [item for item in history if isinstance(item, Mapping) and str(item.get("text") or "").strip()][-MAX_HISTORY_TURNS:]
+    if not turns:
+        return ""
+    lines = [f"{'User' if item.get('role') == 'user' else 'Planner'}: {str(item['text']).strip()[:400]}" for item in turns]
+    return "Conversation so far, oldest first:\n" + "\n".join(lines) + "\n"
+
+
 def _with_user_decisions(before: str, after: str) -> str:
     """A model rewrite cannot drop a choice the user made; it can only restate it."""
 
@@ -431,25 +536,53 @@ def revise_plan(
     context: Sequence[str] = (),
     cell_keys: Sequence[str] | None = None,
     workflows: Sequence[Mapping[str, Any]] = (),
+    history: Sequence[Mapping[str, Any]] = (),
+    allow_question: bool = True,
 ) -> dict[str, Any]:
-    """Propose a revised plan and its diff. The caller decides whether to apply it."""
+    """Propose a revised plan and its diff, or ask one question when the request is unclear.
+
+    The caller decides whether to apply a plan. history is the recent chat, so a
+    follow-up such as "now instead…" makes sense. allow_question is False when the
+    user is answering the planner's question, so it never asks twice in a row.
+    """
 
     if isinstance(provider, DeterministicProvider):
         raise ProviderError("Chat revision needs a live model. Start Jupyter with Ollama configured.")
+    if allow_question:
+        question = missing_step_question(instruction, list(steps))
+        if question:
+            return question
     current = normalize_steps([dict(step) for step in steps])
     visible = [{key: value for key, value in step.items() if key not in {"code", "reports_to"}} for step in current]
     for shown, original in zip(visible, steps):
         if isinstance(original, Mapping) and original.get("variants"):
             shown["variants"], shown["question"] = original.get("variants"), original.get("question", "")
+    numbered = "\n".join(
+        f"Step {index + 1} (id {step['id']}): {step['title']}. {step['purpose']}" for index, step in enumerate(current)
+    )
+    ask_rule = (
+        "If the request could mean more than one step or more than one change, or names a step or "
+        "value that is not in the plan, do not guess: return only "
+        f'{{"question": "one short question", "options": ["2 to {MAX_QUESTION_OPTIONS} short answers"]}} '
+        "instead of a plan.\n"
+    ) if allow_question else "The user has answered your question; return the updated plan now.\n"
     payload, revised = _ask_for_plan(
         provider,
         f"Original request: {request}\nNotebook context: {json.dumps(list(context))}\n"
+        f"Steps now, in order (the user counts them from 1):\n{numbered}\n"
         f"Current plan: {json.dumps(visible)}\nCurrent workflows: {json.dumps(list(workflows))}\n"
+        f"{_history_text(history)}"
         f"Requested change: {instruction}\n"
-        "Return the complete updated plan. Keep the id and wording of steps the change does not "
-        "affect. Keep every 'User decision' line unless the requested change overrides it.\n"
+        "Make exactly the requested change. Keep the id and wording of steps the change does not "
+        "affect, and never remove, merge or rename a step the request does not mention. "
+        "Keep every 'User decision' line unless the requested change overrides it.\n"
+        f"{ask_rule}"
         f"{_PLAN_RULES}\nReturn JSON in this shape: {_PLAN_SHAPE}",
+        allow_question=allow_question,
     )
+    if not revised:
+        options = [str(item).strip() for item in payload.get("options") or [] if str(item).strip()]
+        return {"kind": "question", "question": str(payload["question"]).strip(), "options": options[:MAX_QUESTION_OPTIONS]}
     previous = {step["id"]: step for step in current}
     for step in revised:
         if step["id"] in previous:
@@ -471,8 +604,22 @@ def revise_plan(
             step["code"] = previous[step["id"]]["code"]
         else:
             step["code"] = ""
+    changes = change_lines(current, revised, diff)
+    total = len(current)
+    unasked = [
+        {"id": step["id"], "title": step["title"], "number": index + 1}
+        for index, step in enumerate(current)
+        if step["id"] in diff["removed"] and not _mentions_step(instruction, step, index + 1, total)
+    ]
     result = {
-        "summary": str(payload.get("summary") or "Here is the proposed change."),
+        "kind": "plan",
+        # Said from the diff: the model's own summary often does not describe what it changed.
+        "summary": "; ".join(line["text"] for line in changes) or "No change",
+        "changes": changes,
+        # Only titles or specialists changed: no step added, removed, rewired or rewritten.
+        "wording_only": bool(diff["changed"]) and not (diff["added"] or diff["removed"] or diff["reordered"])
+        and all(set(fields) <= {"title", "agent_role"} for fields in diff["changed"].values()),
+        "unasked_removals": unasked,
         "steps": revised,
         "diff": diff,
         "workflows": _label_from_picks(_with_new_steps(normalize_workflows(payload.get("workflows") or list(workflows), revised), revised), revised),
@@ -511,6 +658,8 @@ def revise_plan_in_notebook(request_json: str) -> None:
         context=notebook_context(_user_namespace()),
         cell_keys=request.get("cell_keys"),
         workflows=request.get("workflows") or (),
+        history=request.get("history") or (),
+        allow_question=request.get("allow_question", True) is not False,
     ))
 
 
